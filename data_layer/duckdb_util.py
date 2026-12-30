@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import msvcrt
+import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -35,7 +36,8 @@ def _quote_literal(value: str) -> str:
 
 def _reject_symlink_or_junction(path: Path, label: str) -> None:
     """Reject symlinks and NTFS junctions on path or any existing ancestor directory."""
-    for candidate in (path, *path.parents):
+    abs_path = Path(os.path.abspath(str(path)))
+    for candidate in (abs_path, *abs_path.parents):
         if candidate.is_symlink():
             raise ValueError(f"{label} must not be or traverse a symlink")
         if candidate.is_junction():
@@ -44,17 +46,26 @@ def _reject_symlink_or_junction(path: Path, label: str) -> None:
 
 @contextmanager
 def open_duckdb(
+    database: str | Path = ":memory:",
     *,
+    read_only: bool = False,
     memory_limit: str = DEFAULT_MEMORY_LIMIT,
     threads: int = DEFAULT_THREADS,
     temp_directory: Path | str | None = None,
 ) -> Iterator[duckdb.DuckDBPyConnection]:
-    """Open an in-memory DuckDB connection locked to UTC with explicit resource bounds."""
+    """Open a DuckDB connection locked to UTC with explicit resource bounds."""
     if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
         raise ValueError(f"threads must be a positive int, got {threads!r}")
     _reject_nul(memory_limit, "memory_limit")
 
-    con = duckdb.connect(":memory:")
+    db_target = str(database)
+    _reject_nul(db_target, "database")
+    if db_target != ":memory:":
+        db_path = Path(os.path.abspath(db_target))
+        _reject_symlink_or_junction(db_path, "database path")
+        con = duckdb.connect(str(db_path), read_only=read_only)
+    else:
+        con = duckdb.connect(":memory:")
     try:
         con.execute("SET TimeZone = 'UTC'")
         con.execute(f"SET memory_limit = {_quote_literal(memory_limit)}")
