@@ -1,23 +1,36 @@
-"""Static Gate 1 (AST + text prescan) and Gate 2 (contract/schema/param) validators."""
+"""Gate 1–4 custom feature validators, pure-Windows sandbox, and check_feature mover."""
 
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
-from collections.abc import Iterable
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import duckdb
+import numpy as np
 import talib
 import yaml
 
-from data_layer.config import ConfigError, _StrictConfigLoader
+from data_layer.config import REPO_ROOT, Config, ConfigError, _StrictConfigLoader, load_config, redact
 from data_layer.constants import PERIODS
+from data_layer.duckdb_util import DEFAULT_MEMORY_LIMIT, DEFAULT_THREADS, _quote_ident, _quote_literal, open_duckdb
 from data_layer.features import CustomFeatureSpec
-from data_layer.talib_registry import BASE_COLUMNS, EXCLUDED, YAML_RESERVED
+from data_layer.talib_registry import BASE_COLUMNS, EXCLUDED, YAML_RESERVED, all_column_names
 from data_layer.validate_raw import BASE_NUMERIC_COLUMNS
+
+_BUILD_ID_RE = re.compile(r"[0-9a-f]{12}")
+_SANDBOX_MAX_ROWS = 5000
+_MIN_NUNIQUE = 8
+_DEFAULT_TIMEOUT_S = 30.0
+_MINIMAL_ENV_KEYS: tuple[str, ...] = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "PATH")
 
 NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 MD_YAML_RE = re.compile(r"\A```yaml[ \t]*\r?\n(.*?)\r?\n```[ \t]*(?:\r?\n|\Z)", re.DOTALL)
@@ -188,13 +201,31 @@ class GateValidationError(ValueError):
 
 @dataclass(frozen=True)
 class GateResult:
-    """Result of Gate 1 or Gate 2 static validation."""
+    """Result of Gate 1–4 validation."""
 
     ok: bool
     failed_gate: str | None = None
     reason: str | None = None
     meta: dict[str, Any] | None = None
     note: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckFeatureResult:
+    """Strict 4-key JSON contract returned by check-feature CLI."""
+
+    status: str
+    feature: str
+    failed_gate: str | None
+    reason: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "feature": self.feature,
+            "failed_gate": self.failed_gate,
+            "reason": self.reason,
+        }
 
 
 def _is_strict_int(node: ast.AST) -> int | None:
@@ -747,3 +778,559 @@ def validate_custom_features_dir(
             )
         )
     return specs
+
+
+# =============================================================================
+# Stage 2c: Pure-Windows Gate 3/4 subprocess sandbox & check_feature()
+# =============================================================================
+
+_WORKER_CODE = r"""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+_WORKER_ERRS = (
+    ArithmeticError,
+    AttributeError,
+    ImportError,
+    IndexError,
+    KeyError,
+    LookupError,
+    NameError,
+    NotImplementedError,
+    OSError,
+    RuntimeError,
+    SyntaxError,
+    TypeError,
+    ValueError,
+    UnicodeDecodeError,
+)
+
+
+def _write_result(result_path: Path, ok: bool, failed_gate: str | None, reason: str) -> None:
+    payload = {"ok": bool(ok), "failed_gate": failed_gate, "reason": str(reason)}
+    with result_path.open("w", encoding="utf-8", newline="\n") as fh:
+        json.dump(payload, fh, allow_nan=False, ensure_ascii=False)
+
+
+def _validate_df(out: object, outputs: list[str], expected_len: int) -> dict[str, np.ndarray]:
+    if not isinstance(out, pd.DataFrame):
+        raise ValueError("gate_3: compute(df) must return a pandas DataFrame")
+    if list(out.columns) != outputs:
+        raise ValueError(f"gate_3: output columns mismatch (expected={outputs}, got={list(out.columns)})")
+    if len(out) != expected_len or not out.index.equals(pd.RangeIndex(expected_len)):
+        raise ValueError(f"gate_3: output index must align with RangeIndex({expected_len})")
+    arrays: dict[str, np.ndarray] = {}
+    for col in outputs:
+        series = out[col]
+        if pd.api.types.is_bool_dtype(series.dtype):
+            raise ValueError(f"gate_3: column '{col}' returned bool dtype")
+        if series.dtype != np.float64:
+            raise ValueError(f"gate_3: column '{col}' returned {series.dtype} (expected float64)")
+        arr = np.ascontiguousarray(series.to_numpy(dtype=np.float64), dtype=np.float64)
+        if np.isinf(arr).any():
+            raise ValueError(f"gate_3: column '{col}' produced inf")
+        arrays[col] = arr
+    return arrays
+
+
+def main() -> None:
+    npz_path = Path(sys.argv[1])
+    py_path = Path(sys.argv[2])
+    meta_path = Path(sys.argv[3])
+    result_path = Path(sys.argv[4])
+
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        feature_name = str(meta["name"])
+        depends_on = [str(d) for d in meta["depends_on"]]
+        outputs = [str(o) for o in meta["outputs"]]
+        warmup_bars = int(meta["warmup_bars"])
+        symbols = [str(s) for s in meta["symbols"]]
+        min_nunique = int(meta["min_nunique"])
+
+        spec = importlib.util.spec_from_file_location(f"_sandbox_feat_{feature_name}", py_path)
+        if spec is None or spec.loader is None:
+            _write_result(result_path, False, "gate_3", "failed to load feature module")
+            return
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "compute", None)
+        if not callable(fn):
+            _write_result(result_path, False, "gate_3", "module does not define callable compute(df)")
+            return
+
+        samples: list[tuple[str, dict[str, np.ndarray]]] = []
+        with np.load(npz_path, allow_pickle=False) as data:
+            for idx, sym in enumerate(symbols):
+                cols = {dep: np.ascontiguousarray(data[f"s{idx}__{dep}"], dtype=np.float64) for dep in depends_on}
+                samples.append((sym, cols))
+
+        for sym, cols in samples:
+            n = len(cols[depends_on[0]])
+            df_full = pd.DataFrame({dep: cols[dep].copy() for dep in depends_on}, index=pd.RangeIndex(n))
+            full_arrays = _validate_df(fn(df_full), outputs, n)
+
+            for col in outputs:
+                tail = full_arrays[col][warmup_bars:]
+                if np.isnan(tail).any():
+                    _write_result(result_path, False, "gate_3", f"{sym}/{col}: NaN after warmup_bars={warmup_bars}")
+                    return
+                nuniq = int(pd.Series(tail).nunique(dropna=True))
+                if nuniq <= min_nunique:
+                    _write_result(
+                        result_path,
+                        False,
+                        "gate_3",
+                        f"{sym}/{col}: nunique={nuniq} must be > {min_nunique} after warmup",
+                    )
+                    return
+
+            cuts = sorted(
+                {c for c in (max(1, warmup_bars // 2), int(n * 0.3), int(n * 0.6), int(n * 0.9)) if 0 < c < n}
+            )
+            if not any(c > warmup_bars for c in cuts):
+                _write_result(
+                    result_path,
+                    False,
+                    "insufficient_sample",
+                    f"{sym}: no cut > warmup_bars={warmup_bars}",
+                )
+                return
+
+            rng = np.random.default_rng(20250101)
+            for cut in cuts:
+                small_data: dict[str, np.ndarray] = {}
+                big_data: dict[str, np.ndarray] = {}
+                for dep in depends_on:
+                    base_arr = cols[dep]
+                    s_arr = base_arr.copy()
+                    tail_s = s_arr[cut:]
+                    fin_s = ~np.isnan(tail_s)
+                    scale = np.where(np.abs(tail_s) > 0.0, np.abs(tail_s) * 0.01, 0.01)
+                    perturbed = tail_s + rng.normal(0.0, 1.0, size=len(tail_s)) * scale
+                    if dep == "volume":
+                        perturbed = np.maximum(perturbed, 0.0)
+                    s_arr[cut:] = np.where(fin_s, perturbed, tail_s)
+                    small_data[dep] = s_arr
+
+                    b_arr = base_arr.copy()
+                    b_arr[cut:] = b_arr[cut:] * 10.0
+                    big_data[dep] = b_arr
+
+                small_out = _validate_df(fn(pd.DataFrame(small_data, index=pd.RangeIndex(n))), outputs, n)
+                big_out = _validate_df(fn(pd.DataFrame(big_data, index=pd.RangeIndex(n))), outputs, n)
+
+                for col in outputs:
+                    ref = full_arrays[col][:cut]
+                    ref_nan = np.isnan(ref)
+                    fin = ~ref_nan
+                    for label, cmp_arr in (("small_perturb", small_out[col][:cut]), ("large_x10", big_out[col][:cut])):
+                        if not np.array_equal(ref_nan, np.isnan(cmp_arr)):
+                            _write_result(
+                                result_path, False, "gate_4", f"{sym}/{col}: {label} NaN mask mismatch at cut={cut}"
+                            )
+                            return
+                        if fin.any():
+                            delta = float(np.max(np.abs(ref[fin] - cmp_arr[fin])))
+                            if delta != 0.0:
+                                _write_result(
+                                    result_path,
+                                    False,
+                                    "gate_4",
+                                    f"{sym}/{col}: {label} causal leak at cut={cut} (max_delta={delta:.3e})",
+                                )
+                                return
+
+                if cut > warmup_bars:
+                    df_trunc = df_full.iloc[:cut].copy()
+                    trunc_out = _validate_df(fn(df_trunc), outputs, cut)
+                    for col in outputs:
+                        ref = full_arrays[col][:cut]
+                        ref_nan = np.isnan(ref)
+                        cmp_arr = trunc_out[col]
+                        if not np.array_equal(ref_nan, np.isnan(cmp_arr)):
+                            _write_result(
+                                result_path, False, "gate_4", f"{sym}/{col}: truncation NaN mask mismatch at cut={cut}"
+                            )
+                            return
+                        fin = ~ref_nan
+                        n_fin = int(np.count_nonzero(fin))
+                        if n_fin <= 0:
+                            _write_result(
+                                result_path,
+                                False,
+                                "gate_4",
+                                f"{sym}/{col}: truncation has zero finite overlap at cut={cut}",
+                            )
+                            return
+                        delta = float(np.max(np.abs(ref[fin] - cmp_arr[fin])))
+                        if delta != 0.0:
+                            _write_result(
+                                result_path,
+                                False,
+                                "gate_4",
+                                f"{sym}/{col}: truncation causal leak at cut={cut} (max_delta={delta:.3e})",
+                            )
+                            return
+
+        _write_result(result_path, True, None, "ok")
+    except _WORKER_ERRS as exc:
+        msg = str(exc)
+        if msg.startswith("gate_3:"):
+            _write_result(result_path, False, "gate_3", msg.removeprefix("gate_3:").strip())
+        else:
+            _write_result(result_path, False, "gate_3", f"{type(exc).__name__}: {msg}")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def _build_minimal_env(sandbox_tmp: Path) -> dict[str, str]:
+    """Build strict minimal Windows environment whitelist for Gate 3/4 subprocess."""
+    env: dict[str, str] = {}
+    for key in _MINIMAL_ENV_KEYS:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    env["TEMP"] = str(sandbox_tmp)
+    env["TMP"] = str(sandbox_tmp)
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["NUMEXPR_NUM_THREADS"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
+    return env
+
+
+def _read_id_strict(path: Path, label: str) -> str:
+    """Read a build ID file without .strip() and validate 12 lowercase hex chars."""
+    if not path.is_file():
+        raise GateValidationError(f"{label} is missing", failed_gate="internal_error")
+    raw = path.read_bytes().decode("utf-8")
+    if _BUILD_ID_RE.fullmatch(raw) is None:
+        raise GateValidationError(f"{label} is invalid (must be 12 lowercase hex chars)", failed_gate="internal_error")
+    return raw
+
+
+def _validate_dataset_for_check(
+    wide_dir: Path,
+    duckdb_dir: Path,
+    *,
+    memory_limit: str = DEFAULT_MEMORY_LIMIT,
+    threads: int = DEFAULT_THREADS,
+) -> Path:
+    """Verify wide_dir/duckdb_dir/train.duckdb paths, 3 ID files, and build_meta (never touches blind.duckdb)."""
+    _reject_symlink_or_junction(wide_dir, "wide_parquet_dir")
+    _reject_symlink_or_junction(duckdb_dir, "duckdb_dir")
+    train_db = duckdb_dir / "train.duckdb"
+    _reject_symlink_or_junction(train_db, "train.duckdb")
+
+    base_id_path = wide_dir / "BASE_BUILD_ID"
+    custom_base_id_path = wide_dir / "CUSTOM_BASE_BUILD_ID"
+    build_id_path = wide_dir / "BUILD_ID"
+    for p, lbl in (
+        (base_id_path, "BASE_BUILD_ID"),
+        (custom_base_id_path, "CUSTOM_BASE_BUILD_ID"),
+        (build_id_path, "BUILD_ID"),
+    ):
+        _reject_symlink_or_junction(p, lbl)
+
+    if not train_db.is_file():
+        raise GateValidationError("train.duckdb is missing", failed_gate="internal_error")
+
+    base_id = _read_id_strict(base_id_path, "BASE_BUILD_ID")
+    custom_base_id = _read_id_strict(custom_base_id_path, "CUSTOM_BASE_BUILD_ID")
+    build_id = _read_id_strict(build_id_path, "BUILD_ID")
+    if custom_base_id != base_id:
+        raise GateValidationError("CUSTOM_BASE_BUILD_ID != BASE_BUILD_ID", failed_gate="internal_error")
+
+    try:
+        with open_duckdb(database=train_db, read_only=True, memory_limit=memory_limit, threads=threads) as con:
+            rows = con.execute("SELECT build_id FROM build_meta").fetchall()
+    except (duckdb.Error, ValueError, OSError) as exc:
+        raise GateValidationError(
+            f"failed to read train.duckdb build_meta: {exc}",
+            failed_gate="internal_error",
+        ) from None
+
+    if len(rows) != 1 or str(rows[0][0]) != build_id:
+        raise GateValidationError("build_meta.build_id does not match BUILD_ID", failed_gate="internal_error")
+    return train_db
+
+
+def _sample_train_symbols(
+    train_db: Path,
+    *,
+    timeframe: str,
+    depends_on: Sequence[str],
+    warmup_bars: int,
+    max_rows: int = _SANDBOX_MAX_ROWS,
+    memory_limit: str = DEFAULT_MEMORY_LIMIT,
+    threads: int = DEFAULT_THREADS,
+) -> list[tuple[str, dict[str, np.ndarray]]]:
+    """Select alpha-first and max-valid-bar symbols from train.duckdb using projection-only SQL."""
+    table = "features_5m" if timeframe == "5m" else "features_1h"
+    nn_cond = " AND ".join(f"{_quote_ident(d)} IS NOT NULL" for d in depends_on)
+    proj_cols = ", ".join(_quote_ident(d) for d in depends_on)
+
+    try:
+        with open_duckdb(database=train_db, read_only=True, memory_limit=memory_limit, threads=threads) as con:
+            alpha_row = con.execute(
+                f"SELECT symbol FROM {table} WHERE {nn_cond} GROUP BY symbol ORDER BY symbol ASC LIMIT 1"
+            ).fetchone()
+            max_row = con.execute(
+                f"SELECT symbol, COUNT(*) AS cnt FROM {table} WHERE {nn_cond} "
+                f"GROUP BY symbol ORDER BY cnt DESC, symbol ASC LIMIT 1"
+            ).fetchone()
+
+            selected: list[str] = []
+            for r in (alpha_row, max_row):
+                if r is not None:
+                    sym = str(r[0])
+                    if sym not in selected:
+                        selected.append(sym)
+
+            if not selected:
+                raise GateValidationError(
+                    f"no valid rows in {table} with non-NULL depends_on",
+                    failed_gate="insufficient_sample",
+                )
+
+            samples: list[tuple[str, dict[str, np.ndarray]]] = []
+            for sym in selected:
+                q_sym = _quote_literal(sym)
+                first_row = con.execute(
+                    f"SELECT MIN(ts) FROM {table} WHERE symbol = {q_sym} AND {nn_cond}"
+                ).fetchone()
+                if first_row is None or first_row[0] is None:
+                    raise GateValidationError(
+                        f"{sym}: no valid starting timestamp in {table}",
+                        failed_gate="insufficient_sample",
+                    )
+                tbl = con.execute(
+                    f"SELECT ts, {proj_cols} FROM {table} "
+                    f"WHERE symbol = {q_sym} AND ts >= ? ORDER BY ts LIMIT {max_rows}",
+                    [first_row[0]],
+                ).to_arrow_table()
+                if tbl is None:
+                    raise GateValidationError(
+                        f"{sym}: empty query result in {table}",
+                        failed_gate="insufficient_sample",
+                    )
+                n = tbl.num_rows
+                if n == 0 or int(n * 0.3) <= warmup_bars:
+                    raise GateValidationError(
+                        f"{sym}: insufficient_sample (n={n}, warmup_bars={warmup_bars})",
+                        failed_gate="insufficient_sample",
+                    )
+                col_map: dict[str, np.ndarray] = {}
+                for dep in depends_on:
+                    arr = tbl.column(dep).combine_chunks().to_numpy(zero_copy_only=False)
+                    col_map[dep] = np.ascontiguousarray(arr, dtype=np.float64)
+                samples.append((sym, col_map))
+            return samples
+    except GateValidationError:
+        raise
+    except (duckdb.Error, ValueError, OSError) as exc:
+        raise GateValidationError(f"failed sampling {table}: {exc}", failed_gate="internal_error") from None
+
+
+def _run_gate3_gate4_sandbox(
+    py_path: Path,
+    meta: dict[str, Any],
+    samples: Sequence[tuple[str, dict[str, np.ndarray]]],
+    *,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
+) -> GateResult:
+    """Execute Gate 3 and Gate 4 in an isolated pure-Windows Python subprocess."""
+    depends_on = [str(d) for d in meta["depends_on"]]
+    with tempfile.TemporaryDirectory(prefix="rei_gate_") as tmp_root:
+        root_p = Path(tmp_root)
+        sandbox_tmp = root_p / "tmp"
+        sandbox_tmp.mkdir(parents=True, exist_ok=True)
+        npz_path = root_p / "sample.npz"
+        meta_path = root_p / "meta.json"
+        result_path = root_p / "result.json"
+
+        packed: dict[str, np.ndarray] = {}
+        symbols: list[str] = []
+        for idx, (sym, cols) in enumerate(samples):
+            symbols.append(sym)
+            for dep in depends_on:
+                packed[f"s{idx}__{dep}"] = np.ascontiguousarray(cols[dep], dtype=np.float64)
+        savez_fn: Any = np.savez
+        savez_fn(npz_path, **packed)
+
+        meta_payload = {
+            "name": str(meta["name"]),
+            "depends_on": depends_on,
+            "outputs": [str(o) for o in meta["outputs"]],
+            "warmup_bars": int(meta["warmup_bars"]),
+            "symbols": symbols,
+            "min_nunique": _MIN_NUNIQUE,
+        }
+        with meta_path.open("w", encoding="utf-8", newline="\n") as fh:
+            json.dump(meta_payload, fh, allow_nan=False, ensure_ascii=False)
+
+        env = _build_minimal_env(sandbox_tmp)
+        try:
+            cmd = [
+                sys.executable,
+                "-I",
+                "-c",
+                _WORKER_CODE,
+                str(npz_path),
+                str(py_path),
+                str(meta_path),
+                str(result_path),
+            ]
+            subprocess.run(
+                cmd,
+                timeout=timeout_s,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                cwd=str(sandbox_tmp),
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return GateResult(ok=False, failed_gate="gate_3", reason=f"sandbox timed out after {timeout_s}s")
+        except OSError as exc:
+            return GateResult(ok=False, failed_gate="gate_3", reason=f"sandbox launch failed: {exc}")
+
+        if not result_path.is_file():
+            return GateResult(ok=False, failed_gate="gate_3", reason="sandbox exited without writing result.json")
+        try:
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            return GateResult(ok=False, failed_gate="gate_3", reason=f"sandbox result.json invalid: {exc}")
+        if not isinstance(payload, dict) or "ok" not in payload:
+            return GateResult(ok=False, failed_gate="gate_3", reason="sandbox result.json malformed")
+
+        if bool(payload["ok"]):
+            return GateResult(ok=True)
+        fg = str(payload.get("failed_gate") or "gate_3")
+        reason = str(payload.get("reason") or "sandbox validation failed")
+        return GateResult(ok=False, failed_gate=fg, reason=reason)
+
+
+def _move_without_overwrite(src_md: Path, src_py: Path, dst_md: Path, dst_py: Path) -> None:
+    """Move paired .md/.py into custom_features/ without overwriting existing targets."""
+    if dst_md.exists() or dst_py.exists():
+        raise GateValidationError(f"target already exists in custom_features: {dst_md.stem}", failed_gate="gate_2")
+    os.rename(src_md, dst_md)
+    try:
+        os.rename(src_py, dst_py)
+    except OSError:
+        if dst_md.exists() and not src_md.exists():
+            os.rename(dst_md, src_md)
+        raise
+
+
+def check_feature(
+    feature_name: str,
+    *,
+    cfg: Config | None = None,
+    config_path: Path | str | None = None,
+    repo_root: Path | None = None,
+    workspace_root: Path | None = None,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
+) -> tuple[CheckFeatureResult, int]:
+    """Validate _drafts/<name>.{md,py} through Gates 1–4 and move into custom_features/ on PASS."""
+    par_url = ""
+    safe_feat = feature_name if isinstance(feature_name, str) else str(feature_name)
+
+    def _fail(failed_gate: str, reason: str, code: int) -> tuple[CheckFeatureResult, int]:
+        return (
+            CheckFeatureResult(
+                status="fail",
+                feature=safe_feat,
+                failed_gate=failed_gate,
+                reason=redact(reason, par_url),
+            ),
+            code,
+        )
+
+    try:
+        if not _is_valid_name(feature_name):
+            return _fail("gate_2", f"invalid feature name: {feature_name!r}", 2)
+
+        actual_repo = REPO_ROOT if repo_root is None else Path(repo_root)
+        actual_ws = (actual_repo / "strategy_search") if workspace_root is None else Path(workspace_root)
+        drafts_dir = actual_ws / "_drafts"
+        custom_dir = actual_ws / "custom_features"
+        for d, lbl in ((actual_ws, "workspace"), (drafts_dir, "_drafts"), (custom_dir, "custom_features")):
+            _reject_symlink_or_junction(d, lbl)
+
+        md_path, py_path = validate_feature_paths(drafts_dir, feature_name)
+
+        dst_md = custom_dir / f"{feature_name}.md"
+        dst_py = custom_dir / f"{feature_name}.py"
+        _reject_symlink_or_junction(dst_md, dst_md.name)
+        _reject_symlink_or_junction(dst_py, dst_py.name)
+        if dst_md.exists() or dst_py.exists():
+            return _fail("gate_2", f"feature '{feature_name}' already exists in custom_features", 2)
+
+        md_text = md_path.read_text(encoding="utf-8")
+        py_source = py_path.read_text(encoding="utf-8")
+
+        g1 = check_gate1(py_source)
+        if not g1.ok:
+            return _fail(g1.failed_gate or "gate_1", g1.reason or "Gate 1 failed", 1)
+
+        talib_cols = frozenset(all_column_names())
+        existing_specs = validate_custom_features_dir(custom_dir, existing_talib_cols=talib_cols)
+        existing_custom_cols: set[str] = set()
+        for spec in existing_specs:
+            for out in spec.outputs:
+                existing_custom_cols.add(out)
+                if spec.timeframe == "1h":
+                    existing_custom_cols.add(f"{out}_1h")
+
+        g2 = check_gate2(
+            md_text,
+            py_source,
+            feature_name=feature_name,
+            existing_talib_cols=talib_cols,
+            existing_custom_cols=frozenset(existing_custom_cols),
+        )
+        if not g2.ok or g2.meta is None:
+            reason_msg = g2.reason or "Gate 2 failed"
+            code = 2 if "collides with custom feature" in reason_msg else 1
+            return _fail(g2.failed_gate or "gate_2", reason_msg, code)
+
+        active_cfg = load_config(config_path) if cfg is None else cfg
+        par_url = active_cfg.oci.par_url
+
+        train_db = _validate_dataset_for_check(active_cfg.paths.wide_parquet_dir, active_cfg.paths.duckdb_dir)
+        samples = _sample_train_symbols(
+            train_db,
+            timeframe=str(g2.meta["timeframe"]),
+            depends_on=[str(d) for d in g2.meta["depends_on"]],
+            warmup_bars=int(g2.meta["warmup_bars"]),
+        )
+
+        g34 = _run_gate3_gate4_sandbox(py_path, g2.meta, samples, timeout_s=timeout_s)
+        if not g34.ok:
+            fg = g34.failed_gate or "gate_3"
+            exit_c = 2 if fg == "insufficient_sample" else 1
+            return _fail(fg, g34.reason or "Gate 3/4 failed", exit_c)
+
+        custom_dir.mkdir(parents=True, exist_ok=True)
+        _move_without_overwrite(md_path, py_path, dst_md, dst_py)
+        return CheckFeatureResult(status="pass", feature=feature_name, failed_gate=None, reason="ok"), 0
+    except ConfigError as exc:
+        return _fail("internal_error", str(exc), 2)
+    except GateValidationError as exc:
+        return _fail(exc.failed_gate, str(exc), 2)
+    except (OSError, UnicodeDecodeError) as exc:
+        return _fail("internal_error", f"IO error: {exc}", 2)

@@ -2480,5 +2480,660 @@ def test_stage2b_audit_r1_gate2_rejects_starred(imports: str, body: str) -> None
     assert "*" in err
 
 
+# =============================================================================
+# Stage 2c: Pure-Windows Gate 3/4 sandbox, check-feature CLI, and INV-L1
+# =============================================================================
 
+
+def _make_stage2c_dataset(tmp_path: Path) -> tuple[object, Path, Path, Path, Path, Path]:
+    """Build a 2-symbol train/blind dataset with enough 1h & 5m bars for Gate 3/4."""
+    from data_layer.build import run_build_base
+
+    raw_dir, wide_dir, duckdb_dir, blind_rep_dir, ws_dir, req_lock = _make_stage2b_dirs(tmp_path)
+    (ws_dir / "_drafts").mkdir(parents=True, exist_ok=True)
+    # 7 days from 2020-06-29 00:00 -> 48h pre-train warmup + 120 1h train bars + 1440 5m train bars
+    _write_table(
+        make_raw_1m(symbols=("AUD_USD", "EUR_USD"), start="2020-06-29 00:00:00", n_minutes=60 * 168),
+        raw_dir / "s2c.parquet",
+    )
+    cfg = _make_stage2b_cfg(raw_dir, wide_dir, duckdb_dir, blind_rep_dir)
+    res, code = run_build_base(
+        cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+        git_hash=_stage2b_fake_git_hash(),
+        requirements_lock_path=req_lock,
+    )
+    assert code == 0, res.reason
+    return cfg, wide_dir, duckdb_dir, ws_dir, req_lock, raw_dir
+
+
+def _assert_4key_json(res: object) -> dict[str, object]:
+    d = res.to_dict()  # type: ignore[attr-defined]
+    assert set(d.keys()) == {"status", "feature", "failed_gate", "reason"}
+    raw = json.dumps(d, allow_nan=False, ensure_ascii=False)
+    parsed = json.loads(raw)
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+@pytest.mark.parametrize(
+    ("name", "tf", "periods", "deps", "outputs", "warmup", "imports", "body"),
+    [
+        (
+            "pos_m5_roc",
+            "5m",
+            [6],
+            ["mid_close"],
+            ["pos_m5_roc"],
+            6,
+            "import numpy as np\nimport pandas as pd\n",
+            "    s = df['mid_close']\n"
+            "    out = (s / s.shift(6)) - 1.0\n"
+            "    return pd.DataFrame({'pos_m5_roc': out.to_numpy(dtype=np.float64)}, index=df.index)",
+        ),
+        (
+            "pos_m5_ema_spread",
+            "5m",
+            [12],
+            ["mid_close"],
+            ["pos_m5_ema_spread"],
+            0,
+            "import numpy as np\nimport pandas as pd\n",
+            "    s = df['mid_close']\n"
+            "    ema = s.ewm(span=12, adjust=False).mean()\n"
+            "    return pd.DataFrame({'pos_m5_ema_spread': (s - ema).to_numpy(dtype=np.float64)}, index=df.index)",
+        ),
+        (
+            "pos_m5_rolling_z",
+            "5m",
+            [12],
+            ["mid_close"],
+            ["pos_m5_rolling_z"],
+            12,
+            "import numpy as np\nimport pandas as pd\n",
+            "    s = df['mid_close']\n"
+            "    mu = s.rolling(12).mean()\n"
+            "    sd = s.rolling(12).std()\n"
+            "    z = ((s - mu) / sd.replace(0.0, np.nan)).fillna(0.0)\n"
+            "    return pd.DataFrame({'pos_m5_rolling_z': z.to_numpy(dtype=np.float64)}, index=df.index)",
+        ),
+        (
+            "pos_m5_talib_rsi",
+            "5m",
+            [6],
+            ["mid_close"],
+            ["pos_m5_talib_rsi"],
+            6,
+            "import numpy as np\nimport pandas as pd\nimport talib\n",
+            "    r = talib.RSI(df['mid_close'].to_numpy(dtype=np.float64), timeperiod=6)\n"
+            "    return pd.DataFrame({'pos_m5_talib_rsi': np.ascontiguousarray(r, dtype=np.float64)}, index=df.index)",
+        ),
+        (
+            "pos_m5_multi_out",
+            "5m",
+            [6],
+            ["mid_high", "mid_low"],
+            ["band_hi", "band_lo"],
+            6,
+            "import numpy as np\nimport pandas as pd\n",
+            "    hi = df['mid_high'].rolling(6).max().to_numpy(dtype=np.float64)\n"
+            "    lo = df['mid_low'].rolling(6).min().to_numpy(dtype=np.float64)\n"
+            "    return pd.DataFrame({'band_hi': hi, 'band_lo': lo}, index=df.index)",
+        ),
+        (
+            "pos_m5_dep_h1",
+            "5m",
+            [6],
+            ["mid_close", "rsi_12_1h"],
+            ["pos_m5_dep_h1"],
+            0,
+            "import numpy as np\nimport pandas as pd\n",
+            "    v = df['mid_close'].to_numpy(dtype=np.float64) * "
+            "(df['rsi_12_1h'].to_numpy(dtype=np.float64) / 100.0)\n"
+            "    return pd.DataFrame({'pos_m5_dep_h1': v}, index=df.index)",
+        ),
+        (
+            "pos_h1_range",
+            "1h",
+            [6],
+            ["mid_high", "mid_low", "mid_close"],
+            ["pos_h1_range"],
+            0,
+            "import numpy as np\nimport pandas as pd\n",
+            "    val = (df['mid_high'] - df['mid_low']) / df['mid_close']\n"
+            "    return pd.DataFrame({'pos_h1_range': val.to_numpy(dtype=np.float64)}, index=df.index)",
+        ),
+        (
+            "pos_h1_ema_shift",
+            "1h",
+            [6],
+            ["mid_close"],
+            ["pos_h1_ema_shift"],
+            1,
+            "import numpy as np\nimport pandas as pd\n",
+            "    ema = df['mid_close'].ewm(span=6, adjust=False).mean()\n"
+            "    val = ema - ema.shift(1)\n"
+            "    return pd.DataFrame({'pos_h1_ema_shift': val.to_numpy(dtype=np.float64)}, index=df.index)",
+        ),
+    ],
+)
+def test_stage2c_check_feature_eight_positive_cases(
+    tmp_path: Path,
+    name: str,
+    tf: str,
+    periods: list[int],
+    deps: list[str],
+    outputs: list[str],
+    warmup: int,
+    imports: str,
+    body: str,
+) -> None:
+    from data_layer.gates import check_feature
+
+    cfg, _wide_dir, _duckdb_dir, ws_dir, _req, _raw = _make_stage2c_dataset(tmp_path)
+    drafts = ws_dir / "_drafts"
+    custom = ws_dir / "custom_features"
+    (drafts / f"{name}.md").write_text(
+        _make_stage2b_md(name, timeframe=tf, periods=periods, depends_on=deps, outputs=outputs, warmup_bars=warmup),
+        encoding="utf-8",
+        newline="\n",
+    )
+    (drafts / f"{name}.py").write_text(
+        _make_stage2b_py(
+            body,
+            name=name,
+            timeframe=tf,
+            periods=periods,
+            depends_on=deps,
+            outputs=outputs,
+            warmup_bars=warmup,
+            imports=imports,
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    res, code = check_feature(
+        name,
+        cfg=cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+    )
+    d = _assert_4key_json(res)
+    assert code == 0, d
+    assert d["status"] == "pass"
+    assert d["failed_gate"] is None
+    assert not (drafts / f"{name}.md").exists()
+    assert not (drafts / f"{name}.py").exists()
+    assert (custom / f"{name}.md").is_file()
+    assert (custom / f"{name}.py").is_file()
+
+
+@pytest.mark.parametrize(
+    ("name", "warmup", "body", "expected_gate", "expected_code"),
+    [
+        (
+            "neg_const",
+            0,
+            "    return pd.DataFrame({'neg_const': np.full(len(df), 1.0, dtype=np.float64)}, index=df.index)",
+            "gate_3",
+            1,
+        ),
+        (
+            "neg_bool",
+            0,
+            "    return pd.DataFrame({'neg_bool': (df['mid_close'] > 1.0)}, index=df.index)",
+            "gate_3",
+            1,
+        ),
+        (
+            "neg_float32",
+            0,
+            "    arr = df['mid_close'].to_numpy(dtype=np.float32)\n"
+            "    return pd.DataFrame({'neg_float32': arr}, index=df.index)",
+            "gate_3",
+            1,
+        ),
+        (
+            "neg_int64",
+            0,
+            "    arr = np.arange(len(df), dtype=np.int64)\n"
+            "    return pd.DataFrame({'neg_int64': arr}, index=df.index)",
+            "gate_3",
+            1,
+        ),
+        (
+            "neg_nullable_f64",
+            0,
+            "    s = pd.Series(df['mid_close'].to_numpy(dtype=np.float64), dtype='Float64', index=df.index)\n"
+            "    return pd.DataFrame({'neg_nullable_f64': s}, index=df.index)",
+            "gate_3",
+            1,
+        ),
+        (
+            "neg_nan_after_warmup",
+            6,
+            "    arr = df['mid_close'].to_numpy(dtype=np.float64).copy()\n"
+            "    arr[10] = np.nan\n"
+            "    return pd.DataFrame({'neg_nan_after_warmup': arr}, index=df.index)",
+            "gate_3",
+            1,
+        ),
+        (
+            "neg_inf",
+            0,
+            "    arr = df['mid_close'].to_numpy(dtype=np.float64) / 0.0\n"
+            "    return pd.DataFrame({'neg_inf': arr}, index=df.index)",
+            "gate_3",
+            1,
+        ),
+        (
+            "neg_lookahead_z",
+            0,
+            "    s = df['mid_close']\n"
+            "    z = (s - s.mean()) / s.std()\n"
+            "    return pd.DataFrame({'neg_lookahead_z': z.to_numpy(dtype=np.float64)}, index=df.index)",
+            "gate_4",
+            1,
+        ),
+        (
+            "neg_trunc_mismatch",
+            0,
+            "    arr = df['mid_close'].to_numpy(dtype=np.float64) + float(len(df)) * 0.001\n"
+            "    return pd.DataFrame({'neg_trunc_mismatch': arr}, index=df.index)",
+            "gate_4",
+            1,
+        ),
+        (
+            "neg_perturb_leak",
+            0,
+            "    arr = df['mid_close'].to_numpy(dtype=np.float64).copy()\n"
+            "    arr[0] = arr[-1]\n"
+            "    return pd.DataFrame({'neg_perturb_leak': arr}, index=df.index)",
+            "gate_4",
+            1,
+        ),
+        (
+            "neg_insufficient",
+            700,
+            "    return pd.DataFrame({'neg_insufficient': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+            "insufficient_sample",
+            2,
+        ),
+        (
+            "neg_blind_comment",
+            0,
+            "    # blind reference\n"
+            "    v = df['mid_close'].to_numpy(dtype=np.float64)\n"
+            "    return pd.DataFrame({'neg_blind_comment': v}, index=df.index)",
+            "gate_1",
+            1,
+        ),
+        (
+            "neg_resample",
+            0,
+            "    return df.resample('1h').last()",
+            "gate_1",
+            1,
+        ),
+        (
+            "neg_cow_trap",
+            0,
+            "    out = pd.DataFrame({'neg_cow_trap': np.zeros(len(df), dtype=np.float64)}, index=df.index)\n"
+            "    out['neg_cow_trap'].iloc[:] = df['mid_close'].to_numpy(dtype=np.float64)\n"
+            "    return out",
+            "gate_3",
+            1,
+        ),
+        (
+            "neg_sysexit",
+            0,
+            "    raise SystemExit(0)",
+            "gate_3",
+            1,
+        ),
+    ],
+)
+def test_stage2c_check_feature_negative_cases_stay_in_drafts(
+    tmp_path: Path,
+    name: str,
+    warmup: int,
+    body: str,
+    expected_gate: str,
+    expected_code: int,
+) -> None:
+    from data_layer.gates import check_feature
+
+    cfg, _wide_dir, _duckdb_dir, ws_dir, _req, _raw = _make_stage2c_dataset(tmp_path)
+    drafts = ws_dir / "_drafts"
+    custom = ws_dir / "custom_features"
+    _write_stage2b_custom(
+        drafts,
+        name,
+        body,
+        timeframe="5m",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=[name],
+        warmup_bars=warmup,
+    )
+
+    res, code = check_feature(
+        name,
+        cfg=cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+    )
+    d = _assert_4key_json(res)
+    assert code == expected_code, d
+    assert d["status"] == "fail"
+    assert d["failed_gate"] == expected_gate
+    assert (drafts / f"{name}.md").is_file()
+    assert (drafts / f"{name}.py").is_file()
+    assert not (custom / f"{name}.md").exists()
+    assert not (custom / f"{name}.py").exists()
+
+
+def test_stage2c_timeout_print_pollution_env_and_path_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from data_layer.gates import _build_minimal_env, check_feature
+
+    cfg, _wide_dir, _duckdb_dir, ws_dir, _req, _raw = _make_stage2c_dataset(tmp_path)
+    drafts = ws_dir / "_drafts"
+    custom = ws_dir / "custom_features"
+
+    # 1. Timeout test completes quickly (~0.5s)
+    _write_stage2b_custom(
+        drafts,
+        "neg_timeout",
+        "    while True:\n        pass",
+        timeframe="5m",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=["neg_timeout"],
+        warmup_bars=0,
+    )
+    t0 = time.monotonic()
+    res_to, code_to = check_feature(
+        "neg_timeout",
+        cfg=cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+        timeout_s=0.5,
+    )
+    assert (time.monotonic() - t0) < 5.0
+    assert code_to == 1
+    assert _assert_4key_json(res_to)["failed_gate"] == "gate_3"
+    assert (drafts / "neg_timeout.py").is_file()
+
+    # 2. print() pollution inside compute(df) must NOT corrupt 4-key JSON
+    _write_stage2b_custom(
+        drafts,
+        "pos_print_noise",
+        "    print('NOT VALID JSON {{{{', flush=True)\n"
+        "    v = df['mid_close'].to_numpy(dtype=np.float64) * 2.0\n"
+        "    return pd.DataFrame({'pos_print_noise': v}, index=df.index)",
+        timeframe="5m",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=["pos_print_noise"],
+        warmup_bars=0,
+    )
+    res_pr, code_pr = check_feature(
+        "pos_print_noise",
+        cfg=cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+    )
+    assert code_pr == 0, res_pr.reason
+    assert _assert_4key_json(res_pr)["status"] == "pass"
+
+    # 3. Same-name file already in custom_features -> exit 2
+    _write_stage2b_custom(
+        drafts,
+        "pos_print_noise",
+        "    v = df['mid_close'].to_numpy(dtype=np.float64) * 2.0\n"
+        "    return pd.DataFrame({'pos_print_noise': v}, index=df.index)",
+        timeframe="5m",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=["pos_print_noise"],
+        warmup_bars=0,
+    )
+    res_dup, code_dup = check_feature(
+        "pos_print_noise",
+        cfg=cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+    )
+    assert code_dup == 2
+    assert _assert_4key_json(res_dup)["status"] == "fail"
+
+    # 4. Output column collides with existing custom column -> exit 2
+    _write_stage2b_custom(
+        drafts,
+        "col_clash",
+        "    v = df['mid_close'].to_numpy(dtype=np.float64) * 3.0\n"
+        "    return pd.DataFrame({'pos_print_noise': v}, index=df.index)",
+        timeframe="5m",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=["pos_print_noise"],
+        warmup_bars=0,
+    )
+    res_cl, code_cl = check_feature(
+        "col_clash",
+        cfg=cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+    )
+    assert code_cl == 2
+    assert _assert_4key_json(res_cl)["status"] == "fail"
+
+    # 5. minimal_env excludes QUANT_CONFIG and GEMINI_API_KEY
+    monkeypatch.setenv("QUANT_CONFIG", str(tmp_path / "secret_cfg.yml"))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake_gemini_secret_key")
+    env = _build_minimal_env(tmp_path / "sb_tmp")
+    assert "QUANT_CONFIG" not in env
+    assert "GEMINI_API_KEY" not in env
+    assert env["OPENBLAS_NUM_THREADS"] == "1"
+    assert env["OMP_NUM_THREADS"] == "1"
+    assert env["MKL_NUM_THREADS"] == "1"
+    assert env["NUMEXPR_NUM_THREADS"] == "1"
+    assert env["PYTHONUTF8"] == "1"
+    assert env["PYTHONNOUSERSITE"] == "1"
+
+    # 6. Symlink and NTFS junction in _drafts/ -> exit 2
+    real_dir = tmp_path / "real_src_feat"
+    real_dir.mkdir()
+    rmd, rpy = _write_stage2b_custom(
+        real_dir,
+        "sym_feat",
+        "    return pd.DataFrame({'sym_feat': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+        timeframe="5m",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=["sym_feat"],
+        warmup_bars=0,
+    )
+    (drafts / "sym_feat.md").symlink_to(rmd)
+    (drafts / "sym_feat.py").write_text(rpy.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    res_sym, code_sym = check_feature(
+        "sym_feat",
+        cfg=cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+    )
+    assert code_sym == 2
+    assert "symlink" in res_sym.reason.lower()
+
+    junc_ws = tmp_path / "junc_ws"
+    junc_ws.mkdir()
+    _winapi.CreateJunction(str(drafts), str(junc_ws / "_drafts"))
+    (junc_ws / "custom_features").mkdir()
+    res_junc, code_junc = check_feature(
+        "neg_timeout",
+        cfg=cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=junc_ws,
+    )
+    assert code_junc == 2
+    assert "junction" in res_junc.reason.lower()
+    assert custom.is_dir()
+
+
+@pytest.mark.parametrize("bad_name", ["0x1f", "on", "con", "nul", "com1", "../bad", "Foo"])
+def test_stage2c_check_feature_bad_names_and_cli_flags(
+    bad_name: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from data_layer.cli import main
+
+    exit_code = main(["check-feature", bad_name])
+    assert exit_code == 2
+    out = capsys.readouterr().out
+    parsed = json.loads(out)
+    assert set(parsed.keys()) == {"status", "feature", "failed_gate", "reason"}
+    assert parsed["status"] == "fail"
+
+    for bad_flag in ("--par-url", "--token", "--workspace-root"):
+        with pytest.raises(SystemExit, match="2"):
+            main(["check-feature", "ok_feat", bad_flag, FAKE_NEW_URL])
+        err = capsys.readouterr().err
+        assert "objectstorage." not in err
+
+
+def test_stage2c_inv_l1_build_custom_preserves_default_and_old_cols_bit_equal(tmp_path: Path) -> None:
+    """INV-L1: adding 1 5m + 1 1h custom feature and running only build-custom preserves default_* bit-for-bit."""
+    from data_layer.build import run_build_custom
+    from data_layer.duckdb_util import open_duckdb
+
+    cfg, wide_dir, duckdb_dir, ws_dir, req_lock, _raw = _make_stage2c_dataset(tmp_path)
+    d5_path = wide_dir / "default_5m.parquet"
+    d1_path = wide_dir / "default_1h.parquet"
+    blind_path = duckdb_dir / "blind.duckdb"
+    train_path = duckdb_dir / "train.duckdb"
+
+    d5_before = (d5_path.stat().st_ino, d5_path.stat().st_mtime_ns, d5_path.stat().st_size)
+    d1_before = (d1_path.stat().st_ino, d1_path.stat().st_mtime_ns, d1_path.stat().st_size)
+    blind_before = (blind_path.stat().st_ino, blind_path.stat().st_mtime_ns)
+    base_id_before = _read_id_strict(wide_dir / "BASE_BUILD_ID")
+    build_id_before = _read_id_strict(wide_dir / "BUILD_ID")
+
+    with open_duckdb(database=train_path, read_only=True) as con:
+        old_5m = con.sql("SELECT * FROM features_5m ORDER BY symbol, ts").to_arrow_table()
+        old_1h = con.sql("SELECT * FROM features_1h ORDER BY symbol, ts").to_arrow_table()
+
+    assert old_5m.num_rows > 0 and old_5m.num_columns > 0
+    assert old_1h.num_rows > 0 and old_1h.num_columns > 0
+
+    _write_stage2b_custom(
+        ws_dir / "custom_features",
+        "inv_m5",
+        "    return pd.DataFrame({'inv_m5': df['mid_close'].to_numpy(dtype=np.float64) * 1.5}, index=df.index)",
+        timeframe="5m",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=["inv_m5"],
+        warmup_bars=0,
+    )
+    _write_stage2b_custom(
+        ws_dir / "custom_features",
+        "inv_h1",
+        "    return pd.DataFrame({'inv_h1': df['mid_close'].to_numpy(dtype=np.float64) * 2.5}, index=df.index)",
+        timeframe="1h",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=["inv_h1"],
+        warmup_bars=0,
+    )
+
+    res, code = run_build_custom(
+        cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+        git_hash=_stage2b_fake_git_hash(),
+        requirements_lock_path=req_lock,
+    )
+    assert code == 0, res.reason
+
+    assert (d5_path.stat().st_ino, d5_path.stat().st_mtime_ns, d5_path.stat().st_size) == d5_before
+    assert (d1_path.stat().st_ino, d1_path.stat().st_mtime_ns, d1_path.stat().st_size) == d1_before
+    assert (blind_path.stat().st_ino, blind_path.stat().st_mtime_ns) == blind_before
+    assert _read_id_strict(wide_dir / "BASE_BUILD_ID") == base_id_before
+    assert _read_id_strict(wide_dir / "CUSTOM_BASE_BUILD_ID") == base_id_before
+    assert _read_id_strict(wide_dir / "BUILD_ID") != build_id_before
+
+    with open_duckdb(database=train_path, read_only=True) as con:
+        new_5m = con.sql("SELECT * FROM features_5m ORDER BY symbol, ts").to_arrow_table()
+        new_1h = con.sql("SELECT * FROM features_1h ORDER BY symbol, ts").to_arrow_table()
+
+    assert new_5m.num_rows == old_5m.num_rows
+    assert new_1h.num_rows == old_1h.num_rows
+    assert "inv_m5" in new_5m.column_names
+    assert "inv_h1_1h" in new_5m.column_names
+    assert "inv_h1" in new_1h.column_names
+
+    for tbl_name, old_tbl, new_tbl in (("features_5m", old_5m, new_5m), ("features_1h", old_1h, new_1h)):
+        for col in old_tbl.column_names:
+            o_arr = old_tbl.column(col).combine_chunks()
+            n_arr = new_tbl.column(col).combine_chunks()
+            assert o_arr.equals(n_arr), f"INV-L1 bit-equal failed on {tbl_name}.{col}"
+    print(
+        f"INV-L1 verified: features_5m={old_5m.num_columns}cols/{old_5m.num_rows}rows, "
+        f"features_1h={old_1h.num_columns}cols/{old_1h.num_rows}rows"
+    )
+
+
+def test_stage2c_build_custom_only_reruns_gate1_gate2(tmp_path: Path) -> None:
+    """build-custom rejects Gate 1 violations but allows Gate-3-only violations (e.g. constant column)."""
+    from data_layer.build import run_build_custom
+
+    cfg, _wide_dir, _duckdb_dir, ws_dir, req_lock, _raw = _make_stage2c_dataset(tmp_path)
+    custom = ws_dir / "custom_features"
+
+    # Constant column (Gate 3 violation only, passes Gate 1/2) -> build-custom succeeds
+    _write_stage2b_custom(
+        custom,
+        "const_ok_bc",
+        "    return pd.DataFrame({'const_ok_bc': np.full(len(df), 5.0, dtype=np.float64)}, index=df.index)",
+        timeframe="5m",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=["const_ok_bc"],
+        warmup_bars=0,
+    )
+    res_c, code_c = run_build_custom(
+        cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+        git_hash=_stage2b_fake_git_hash(),
+        requirements_lock_path=req_lock,
+    )
+    assert code_c == 0, res_c.reason
+
+    # Gate 1 violation -> build-custom fails
+    _write_stage2b_custom(
+        custom,
+        "bad_g1_bc",
+        "    # blind mention\n"
+        "    return pd.DataFrame({'bad_g1_bc': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+        timeframe="5m",
+        periods=[6],
+        depends_on=["mid_close"],
+        outputs=["bad_g1_bc"],
+        warmup_bars=0,
+    )
+    res_g1, code_g1 = run_build_custom(
+        cfg,  # type: ignore[arg-type]
+        repo_root=tmp_path,
+        workspace_root=ws_dir,
+        git_hash=_stage2b_fake_git_hash(),
+        requirements_lock_path=req_lock,
+    )
+    assert code_g1 == 1
+    assert res_g1.reason is not None and "gate_1" in res_g1.reason
 

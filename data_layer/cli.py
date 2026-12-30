@@ -1,4 +1,4 @@
-"""Thin argparse CLI wrapper for data_layer (Stage 2b: build-base and build-custom)."""
+"""Thin argparse CLI wrapper for data_layer (build-base, build-custom, check-feature)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import NoReturn
 
 from data_layer.build import run_build_base, run_build_custom
 from data_layer.config import redact
+from data_layer.gates import check_feature
 
 
 class _RedactingArgumentParser(argparse.ArgumentParser):
@@ -38,6 +39,11 @@ def _build_parser() -> _RedactingArgumentParser:
         "build-custom",
         help="Recompute custom_*.parquet from default_*.parquet without touching raw or default layers.",
     )
+    cf = sub.add_parser(
+        "check-feature",
+        help="Validate strategy_search/_drafts/<name>.{md,py} through Gates 1-4 and move to custom_features/.",
+    )
+    cf.add_argument("feature_name", help="Custom feature name (stem of _drafts/<name>.{md,py}).")
     return parser
 
 
@@ -52,6 +58,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "build-custom":
         result, exit_code = run_build_custom()
         sys.stdout.write(json.dumps(result.to_dict(), allow_nan=False, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        return exit_code
+    if args.command == "check-feature":
+        cf_result, exit_code = check_feature(args.feature_name)
+        sys.stdout.write(json.dumps(cf_result.to_dict(), allow_nan=False, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         return exit_code
     parser.error(f"unknown command: {args.command}")
