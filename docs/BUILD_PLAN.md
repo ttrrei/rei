@@ -169,6 +169,11 @@ strategy_search/catalog.yaml
   - pyarrow 27.0.0：逐列 `pa.array(..., mask=np.isnan(arr))`、`ns` 先查 `% 1000`、清 pandas metadata。
   - PyYAML 6.0.5：`<<` 按 `tag:yaml.org,2002:merge` 拦、`1e-5` 须写 `1.0e-5`、`12:30` 须加引号、列表内重复键必拦。
   - mypy 2.5.0：三层 override 并列 `ignore_missing_imports = true` 与 `disable_error_code = ["import-untyped"]`。
+  - **Windows Stage -1 已收口（2026-12-30，Py 3.12.10，`requirements.lock` SHA-256：`fbb0fd6536f4795ceaa4c8c84e0d01ecd0ab6f2eae0e9adec10e79c2fd734aef`）**：
+    - `EMPTY_EXCLUDE_SUPPORTED=True`：DuckDB 2.0.1 原生支持空 `custom_5m.parquet`（仅 `symbol`/`ts` 2 列 0 行）时的 `c.* EXCLUDE (symbol, ts)` 两表 `LEFT JOIN`，不触发 `INTERFACES.md §二.1` 兜底规则。
+    - 宿主 DuckDB 默认 `TimeZone` 为 `'Australia/Sydney'`，`SET TimeZone='UTC'` 生效；`msvcrt.locking`（含强杀 `0.000s` 自动释放）与开发者模式 symlink / NTFS Junction（`is_symlink`/`is_junction` 互斥）均 PASS。
+    - 读 3 个 ID 文件必须用 `path.read_bytes().decode("utf-8")`（Python 3.12 `Path.read_text()` 不支持 `newline=`，默认通用换行会吞 `\r`）。
+    - DuckDB 2.0.1 `con.execute(sql, [sym]).to_arrow_table()` 会打印无害 extra-copy `UserWarning`；严禁为消 warning 退回字符串拼 `sym`（Stage 3c 可测 `con.sql(sql, params=[sym]).to_arrow_table()`，不行则保留参数化 `con.execute`）。
 
 ---
 
