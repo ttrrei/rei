@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import gc
-import importlib.util
 import os
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TextIO, cast
+from typing import TextIO
 
 import duckdb
 import numpy as np
-import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -24,19 +22,7 @@ from data_layer.validate_raw import BASE_NUMERIC_COLUMNS
 
 PARQUET_COMPRESSION = "snappy"
 PARQUET_ROW_GROUP_SIZE = 49152  # inside 32k-64k contract window
-
-_CUSTOM_EXEC_ERRS = (
-    ArithmeticError,
-    AttributeError,
-    IndexError,
-    KeyError,
-    LookupError,
-    NameError,
-    NotImplementedError,
-    RuntimeError,
-    TypeError,
-    ValueError,
-)
+DEFAULT_CUSTOM_TIMEOUT_S = 60.0
 
 
 class FeatureError(ValueError):
@@ -58,7 +44,7 @@ class FeatureError(ValueError):
 
 @dataclass(frozen=True)
 class CustomFeatureSpec:
-    """Validated custom feature metadata and source path passed from gates.py."""
+    """Validated custom feature metadata, source path, and optional bytes snapshot from gates.py."""
 
     name: str
     timeframe: str
@@ -69,6 +55,8 @@ class CustomFeatureSpec:
     note: str
     py_path: Path
     md_path: Path
+    md_bytes: bytes | None = None
+    py_bytes: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +85,7 @@ class CustomFeaturesResult:
     cols_1h: int
     custom_5m_path: Path
     custom_1h_path: Path
+    warnings: list[dict[str, object]] = field(default_factory=list)
 
 
 def _reject_symlink_or_junction(path: Path, label: str, *, stage: str = "features") -> None:
@@ -155,105 +144,84 @@ def _float64_nullable_array(
     return pa.array(arr, type=pa.float64(), mask=np.isnan(arr))
 
 
-def _load_custom_callable(spec: CustomFeatureSpec) -> Callable[[pd.DataFrame], pd.DataFrame]:
-    """Load compute(df) from a Gate-1/2-validated custom feature .py file."""
-    mod_name = f"_custom_feat_{spec.name}"
-    loader = importlib.util.spec_from_file_location(mod_name, spec.py_path)
-    if loader is None or loader.loader is None:
-        raise FeatureError(
-            f"failed to load custom feature '{spec.name}'",
-            stage="custom",
-            feature_name=spec.name,
-        )
-    module = importlib.util.module_from_spec(loader)
+def _load_custom_bytes(spec: CustomFeatureSpec) -> bytes:
+    """Return validated bytes snapshot for spec, reading once if not already attached."""
+    if spec.py_bytes is not None:
+        return spec.py_bytes
     try:
-        loader.loader.exec_module(module)
-    except _CUSTOM_EXEC_ERRS as exc:
+        return spec.py_path.read_bytes()
+    except OSError as exc:
         raise FeatureError(
-            f"custom feature '{spec.name}' load failed: {type(exc).__name__}",
+            f"failed to read custom feature '{spec.name}' ({type(exc).__name__})",
             stage="custom",
             feature_name=spec.name,
         ) from None
-    fn = getattr(module, "compute", None)
-    if not callable(fn):
-        raise FeatureError(
-            f"custom feature '{spec.name}' does not define callable compute(df)",
-            stage="custom",
-            feature_name=spec.name,
-        )
-    return cast(Callable[[pd.DataFrame], pd.DataFrame], fn)
 
 
 def _run_custom_feature(
     spec: CustomFeatureSpec,
-    fn: Callable[[pd.DataFrame], pd.DataFrame],
+    py_bytes: bytes,
     col_arrays: dict[str, np.ndarray],
     n_rows: int,
     symbol: str,
-) -> dict[str, np.ndarray]:
-    """Execute one custom feature on its declared depends_on slice and validate output."""
+    *,
+    timeout_s: float = DEFAULT_CUSTOM_TIMEOUT_S,
+) -> tuple[dict[str, np.ndarray], list[dict[str, object]]]:
+    """Execute one custom feature in an isolated subprocess worker with full-length causal recheck."""
+    from data_layer.gates import CustomSubprocessError, execute_custom_feature_subprocess
+
     if n_rows == 0:
-        return {out_col: np.array([], dtype=np.float64) for out_col in spec.outputs}
+        return {out_col: np.array([], dtype=np.float64) for out_col in spec.outputs}, []
     valid_mask = np.ones(n_rows, dtype=bool)
     for dep in spec.depends_on:
         dep_arr = np.ascontiguousarray(col_arrays[dep], dtype=np.float64)
         valid_mask &= ~np.isnan(dep_arr)
     if not valid_mask.any():
-        return {out_col: np.full(n_rows, np.nan, dtype=np.float64) for out_col in spec.outputs}
+        all_null_warns: list[dict[str, object]] = [
+            {"symbol": symbol, "code": "custom_all_null", "feature": spec.name, "column": out_col}
+            for out_col in spec.outputs
+        ]
+        return {out_col: np.full(n_rows, np.nan, dtype=np.float64) for out_col in spec.outputs}, all_null_warns
     start = int(np.flatnonzero(valid_mask)[0])
-    m = n_rows - start
-    idx = pd.RangeIndex(m)
     inp_data = {dep: np.ascontiguousarray(col_arrays[dep][start:], dtype=np.float64).copy() for dep in spec.depends_on}
-    inp_df = pd.DataFrame(inp_data, index=idx)
     try:
-        out = fn(inp_df)
-    except _CUSTOM_EXEC_ERRS as exc:
+        worker_out = execute_custom_feature_subprocess(
+            py_bytes,
+            feature_name=spec.name,
+            depends_on=spec.depends_on,
+            outputs=spec.outputs,
+            warmup_bars=spec.warmup_bars,
+            col_arrays=inp_data,
+            symbol=symbol,
+            timeout_s=timeout_s,
+            verify_causal=True,
+        )
+    except CustomSubprocessError as exc:
+        raise FeatureError(
+            str(exc),
+            stage="custom",
+            feature_name=spec.name,
+            symbol=symbol,
+        ) from None
+    except (OSError, ValueError, RuntimeError, MemoryError) as exc:
         raise FeatureError(
             f"custom feature '{spec.name}' raised {type(exc).__name__} for symbol={symbol}",
             stage="custom",
             feature_name=spec.name,
             symbol=symbol,
         ) from None
-    if not isinstance(out, pd.DataFrame):
-        raise FeatureError(
-            f"custom feature '{spec.name}' must return a DataFrame for symbol={symbol}",
-            stage="custom",
-            feature_name=spec.name,
-            symbol=symbol,
-        )
-    if list(out.columns) != list(spec.outputs):
-        raise FeatureError(
-            f"custom feature '{spec.name}' output columns mismatch for symbol={symbol}",
-            stage="custom",
-            feature_name=spec.name,
-            symbol=symbol,
-        )
-    if len(out) != m or not out.index.equals(idx):
-        raise FeatureError(
-            f"custom feature '{spec.name}' output index misaligned for symbol={symbol}",
-            stage="custom",
-            feature_name=spec.name,
-            symbol=symbol,
-        )
     result: dict[str, np.ndarray] = {}
+    warnings: list[dict[str, object]] = []
     for out_col in spec.outputs:
-        series = out[out_col]
-        if pd.api.types.is_bool_dtype(series.dtype):
+        arr = worker_out[out_col]
+        if arr.dtype != np.float64:
             raise FeatureError(
-                f"custom feature '{spec.name}' column '{out_col}' returned bool dtype for symbol={symbol}",
-                stage="custom",
-                feature_name=spec.name,
-                symbol=symbol,
-            )
-        if series.dtype != np.float64:
-            raise FeatureError(
-                f"custom feature '{spec.name}' column '{out_col}' returned {series.dtype} (expected float64) "
+                f"custom feature '{spec.name}' column '{out_col}' returned {arr.dtype} (expected float64) "
                 f"for symbol={symbol}",
                 stage="custom",
                 feature_name=spec.name,
                 symbol=symbol,
             )
-        arr = np.ascontiguousarray(series.to_numpy(dtype=np.float64), dtype=np.float64)
         if np.isinf(arr).any():
             raise FeatureError(
                 f"custom feature '{spec.name}' column '{out_col}' produced inf for symbol={symbol}",
@@ -263,8 +231,10 @@ def _run_custom_feature(
             )
         full_arr = np.full(n_rows, np.nan, dtype=np.float64)
         full_arr[start:] = arr
+        if np.isnan(full_arr).all():
+            warnings.append({"symbol": symbol, "code": "custom_all_null", "feature": spec.name, "column": out_col})
         result[out_col] = full_arr
-    return result
+    return result, warnings
 
 
 def _compute_base_and_talib(
@@ -596,8 +566,9 @@ def build_custom_features(
     threads: int = DEFAULT_THREADS,
     temp_directory: Path | str | None = None,
     progress_stream: TextIO | None = None,
+    custom_timeout_s: float = DEFAULT_CUSTOM_TIMEOUT_S,
 ) -> CustomFeaturesResult:
-    """Compute custom features by projection-only reads from default_*.parquet into custom_*.parquet.tmp."""
+    """Compute custom features in isolated subprocesses from default_*.parquet into custom_*.parquet.tmp."""
     out_dir = Path(wide_parquet_dir)
     d5_path = Path(default_5m_path)
     d1_path = Path(default_1h_path)
@@ -625,7 +596,7 @@ def build_custom_features(
     schema_c5 = _build_schema([*custom_5m_cols, *custom_1h_suffix_cols])
     empty_key_schema = _build_schema([])
 
-    # Case 1: 0 custom features -> both files 0 rows (symbol, ts), metadata=None, skip keyset check
+    # Case 1: 0 custom features -> both files 0 rows (symbol, ts), metadata=None, zero subprocesses
     if not custom_1h and not custom_5m:
         pq.write_table(pa.Table.from_pylist([], schema=empty_key_schema), c1_tmp, compression=PARQUET_COMPRESSION)
         pq.write_table(pa.Table.from_pylist([], schema=empty_key_schema), c5_tmp, compression=PARQUET_COMPRESSION)
@@ -638,15 +609,17 @@ def build_custom_features(
             cols_1h=2,
             custom_5m_path=c5_tmp,
             custom_1h_path=c1_tmp,
+            warnings=[],
         )
 
     deps_1h = sorted({d for cf in custom_1h for d in cf.depends_on})
     deps_5m = sorted({d for cf in custom_5m for d in cf.depends_on})
-    callables_1h = {cf.name: _load_custom_callable(cf) for cf in custom_1h}
-    callables_5m = {cf.name: _load_custom_callable(cf) for cf in custom_5m}
+    sources_1h = {cf.name: _load_custom_bytes(cf) for cf in custom_1h}
+    sources_5m = {cf.name: _load_custom_bytes(cf) for cf in custom_5m}
 
     symbols_1h: list[str] = []
     symbols_5m: list[str] = []
+    warnings: list[dict[str, object]] = []
     total_rows_1h = 0
     total_rows_5m = 0
 
@@ -671,7 +644,16 @@ def build_custom_features(
                 del proj_1h
                 cols_1h_out: dict[str, np.ndarray] = {}
                 for cf in custom_1h:
-                    cols_1h_out.update(_run_custom_feature(cf, callables_1h[cf.name], cols_1h_in, n_1h, sym))
+                    out_map, cf_warns = _run_custom_feature(
+                        cf,
+                        sources_1h[cf.name],
+                        cols_1h_in,
+                        n_1h,
+                        sym,
+                        timeout_s=custom_timeout_s,
+                    )
+                    cols_1h_out.update(out_map)
+                    warnings.extend(cf_warns)
                 del cols_1h_in
                 tbl_1h = _build_aligned_table(
                     sym_1h, ts_1h, custom_1h_cols, cols_1h_out, schema_c1, sym, owner_1h, stage="custom"
@@ -692,7 +674,16 @@ def build_custom_features(
 
             c5_arrays: dict[str, np.ndarray] = {}
             for cf in custom_5m:
-                c5_arrays.update(_run_custom_feature(cf, callables_5m[cf.name], cols_5m_in, n_5m, sym))
+                out_map, cf_warns = _run_custom_feature(
+                    cf,
+                    sources_5m[cf.name],
+                    cols_5m_in,
+                    n_5m,
+                    sym,
+                    timeout_s=custom_timeout_s,
+                )
+                c5_arrays.update(out_map)
+                warnings.extend(cf_warns)
             del cols_5m_in
 
             if custom_1h and mem_1h_out is not None:
@@ -759,8 +750,11 @@ def build_custom_features(
             writer_5m.close()
         if not succeeded:
             for tmp_p in (c1_tmp, c5_tmp):
-                if not tmp_p.is_symlink() and not tmp_p.is_junction():
-                    tmp_p.unlink(missing_ok=True)
+                try:
+                    if not tmp_p.is_symlink() and not tmp_p.is_junction():
+                        tmp_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     return CustomFeaturesResult(
         symbols_5m=symbols_5m,
@@ -771,4 +765,5 @@ def build_custom_features(
         cols_1h=len(schema_c1.names),
         custom_5m_path=c5_tmp,
         custom_1h_path=c1_tmp,
+        warnings=warnings,
     )

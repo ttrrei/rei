@@ -8,8 +8,17 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pytest
+import yaml
 
+from data_layer.config import ConfigError, _StrictConfigLoader
 from data_layer.constants import TRAIN_START
+
+_CONFIG_PATH_KEYS: tuple[str, ...] = (
+    "raw_parquet_dir",
+    "wide_parquet_dir",
+    "duckdb_dir",
+    "blind_reports_dir",
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -33,10 +42,26 @@ def assert_isolated_path(path: Path | str, allowed_root: Path) -> Path:
 
 
 def guard_quant_config(config_env: str | None, allowed_root: Path) -> None:
-    """Reject QUANT_CONFIG values pointing outside allowed_root."""
+    """Reject QUANT_CONFIG values and configured paths.* pointing outside allowed_root."""
     if not config_env:
         return
-    assert_isolated_path(config_env, allowed_root)
+    cfg_path = assert_isolated_path(config_env, allowed_root)
+    if not cfg_path.is_file():
+        return
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+        data = yaml.load(raw_text, Loader=_StrictConfigLoader)
+    except (ConfigError, yaml.YAMLError, ValueError, OSError, UnicodeDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    paths_sec = data.get("paths")
+    if not isinstance(paths_sec, dict):
+        return
+    for key in _CONFIG_PATH_KEYS:
+        val = paths_sec.get(key)
+        if isinstance(val, str) and val.strip():
+            assert_isolated_path(val, allowed_root)
 
 
 def _walk_asset_dir(root: Path, base: Path, entries: list[tuple[str, bool, bool, int, int]]) -> None:

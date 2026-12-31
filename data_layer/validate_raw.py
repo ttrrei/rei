@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections import defaultdict
 from collections.abc import Sequence
@@ -73,71 +74,75 @@ class ValidationResult:
 
 @dataclass(frozen=True)
 class _FileSymbolRange:
-    file_name: str
+    file_idx: int
     rows: int
     min_ts: datetime
     max_ts: datetime
     vol_warn_count: int
 
 
-def _reject_raw_symlink_or_junction(path: Path) -> None:
+def _reject_raw_symlink_or_junction(path: Path, label: str = "raw_file") -> None:
     """Reject symlinks and NTFS junctions on a raw Parquet path or any existing ancestor directory."""
-    for candidate in (path, *path.parents):
+    abs_path = Path(os.path.abspath(str(path)))
+    for candidate in (abs_path, *abs_path.parents):
         if candidate.is_symlink():
-            raise RawValidationError(f"{path.name}: raw Parquet path must not be or traverse a symlink")
+            raise RawValidationError(f"{label}: raw Parquet path must not be or traverse a symlink")
         if candidate.is_junction():
-            raise RawValidationError(f"{path.name}: raw Parquet path must not be or traverse an NTFS junction")
+            raise RawValidationError(f"{label}: raw Parquet path must not be or traverse an NTFS junction")
 
 
-def _check_ns_timestamps(path: Path) -> None:
+def _check_ns_timestamps(path: Path, label: str = "raw_file") -> None:
     """Reject null or sub-microsecond timestamp[ns] values before lossless cast to us."""
-    pf = pq.ParquetFile(path)
-    for batch in pf.iter_batches(columns=["ts"]):
-        col = batch.column(0)
-        if col.null_count > 0:
-            raise RawValidationError(f"{path.name}: ts column contains null value(s)")
-        if len(col) == 0:
-            continue
-        rem = pc.remainder(col.cast(pa.int64()), 1000)
-        if bool(pc.any(pc.not_equal(rem, 0)).as_py()):
-            raise RawValidationError(f"{path.name}: timestamp[ns] has sub-microsecond remainder")
+    try:
+        pf = pq.ParquetFile(path)
+        for batch in pf.iter_batches(columns=["ts"]):
+            col = batch.column(0)
+            if col.null_count > 0:
+                raise RawValidationError(f"{label}: ts column contains null value(s)")
+            if len(col) == 0:
+                continue
+            rem = pc.remainder(col.cast(pa.int64()), 1000)
+            if bool(pc.any(pc.not_equal(rem, 0)).as_py()):
+                raise RawValidationError(f"{label}: timestamp[ns] has sub-microsecond remainder")
+    except (OSError, pa.ArrowException):
+        raise RawValidationError(f"{label}: failed to read timestamp[ns] data") from None
 
 
-def validate_file_schema(path: Path) -> pa.Schema:
+def validate_file_schema(path: Path, *, _label: str = "raw_file") -> pa.Schema:
     """Validate a single raw Parquet file schema without union_by_name."""
-    _reject_raw_symlink_or_junction(path)
+    _reject_raw_symlink_or_junction(path, _label)
     if not path.is_file():
-        raise RawValidationError(f"{path.name}: raw Parquet file does not exist")
+        raise RawValidationError(f"{_label}: raw Parquet file does not exist")
 
     try:
         schema = pq.read_schema(path)
     except (OSError, pa.ArrowException):
-        raise RawValidationError(f"{path.name}: failed to read Parquet schema") from None
+        raise RawValidationError(f"{_label}: failed to read Parquet schema") from None
 
     names = set(schema.names)
     if names != _EXPECTED_COLUMN_SET:
         missing = sorted(_EXPECTED_COLUMN_SET - names)
         extra = sorted(names - _EXPECTED_COLUMN_SET)
-        raise RawValidationError(f"{path.name}: column mismatch (missing={missing}, extra={extra})")
+        raise RawValidationError(f"{_label}: column mismatch (missing={missing}, extra={extra})")
 
     sym_type = schema.field("symbol").type
     if not (pa.types.is_string(sym_type) or pa.types.is_large_string(sym_type)):
-        raise RawValidationError(f"{path.name}: symbol column must be string")
+        raise RawValidationError(f"{_label}: symbol column must be string")
 
     ts_type = schema.field("ts").type
     if not pa.types.is_timestamp(ts_type):
-        raise RawValidationError(f"{path.name}: ts column must be a timestamp type")
+        raise RawValidationError(f"{_label}: ts column must be a timestamp type")
     if ts_type.unit not in _ALLOWED_TS_UNITS:
-        raise RawValidationError(f"{path.name}: unsupported timestamp unit {ts_type.unit!r}")
+        raise RawValidationError(f"{_label}: unsupported timestamp unit {ts_type.unit!r}")
     if ts_type.tz is not None and ts_type.tz.upper() not in _UTC_TZ_NAMES:
-        raise RawValidationError(f"{path.name}: ts timezone must be UTC, got {ts_type.tz!r}")
+        raise RawValidationError(f"{_label}: ts timezone must be UTC, got {ts_type.tz!r}")
     if ts_type.unit == "ns":
-        _check_ns_timestamps(path)
+        _check_ns_timestamps(path, _label)
 
     for col in BASE_NUMERIC_COLUMNS:
         col_type = schema.field(col).type
         if not pa.types.is_float64(col_type):
-            raise RawValidationError(f"{path.name}: column {col} must be float64")
+            raise RawValidationError(f"{_label}: column {col} must be float64")
 
     return schema
 
@@ -173,15 +178,16 @@ def validate_raw(
     if not paths:
         return ValidationResult(fingerprints=[], warnings=[], total_rows=0, symbols=[])
 
-    for path in paths:
-        validate_file_schema(path)
+    for idx, path in enumerate(paths):
+        validate_file_schema(path, _label=f"raw_file[{idx}]")
 
     price_valid_expr = _price_valid_sql()
-    vol_norm_expr = "CASE WHEN isnan(volume) THEN NULL ELSE volume END"
+    vol_norm_expr = "CASE WHEN NOT isfinite(volume) AND NOT isinf(volume) THEN NULL ELSE volume END"
     by_symbol: dict[str, list[_FileSymbolRange]] = defaultdict(list)
 
     with open_duckdb(memory_limit=memory_limit, threads=threads, temp_directory=temp_directory) as con:
-        for path in paths:
+        for idx, path in enumerate(paths):
+            label = f"raw_file[{idx}]"
             q_path = _quote_literal(path.resolve().as_posix())
             src = f"read_parquet({q_path}, file_row_number=true)"
 
@@ -190,12 +196,12 @@ def validate_raw(
             ).fetchone()
             null_cnt = int(null_row[0]) if null_row is not None else 0
             if null_cnt > 0:
-                raise RawValidationError(f"{path.name}: {null_cnt} row(s) with null symbol or ts")
+                raise RawValidationError(f"{label}: {null_cnt} row(s) with null symbol or ts")
 
             sym_rows = con.execute(f"SELECT DISTINCT symbol FROM {src} ORDER BY symbol").fetchall()
             for (sym,) in sym_rows:
                 if not isinstance(sym, str) or SYMBOL_RE.fullmatch(sym) is None:
-                    raise RawValidationError(f"{path.name}: invalid symbol format")
+                    raise RawValidationError(f"{label}: invalid symbol format")
 
             bad_order = con.execute(
                 f"""
@@ -218,7 +224,7 @@ def validate_raw(
             if bad_order is not None:
                 bad_sym, bad_row_num = bad_order
                 raise RawValidationError(
-                    f"{path.name}: non-increasing or duplicate ts for symbol={bad_sym} at row_number={bad_row_num}"
+                    f"{label}: non-increasing or duplicate ts for symbol={bad_sym} at row_number={bad_row_num}"
                 )
 
             price_row = con.execute(
@@ -226,7 +232,7 @@ def validate_raw(
             ).fetchone()
             bad_prices = int(price_row[0]) if price_row is not None else 0
             if bad_prices > 0:
-                raise RawValidationError(f"{path.name}: {bad_prices} invalid price/OHLC/spread row(s)")
+                raise RawValidationError(f"{label}: {bad_prices} invalid price/OHLC/spread row(s)")
 
             vol_row = con.execute(
                 f"""
@@ -237,7 +243,7 @@ def validate_raw(
             ).fetchone()
             bad_vols = int(vol_row[0]) if vol_row is not None else 0
             if bad_vols > 0:
-                raise RawValidationError(f"{path.name}: {bad_vols} invalid volume row(s)")
+                raise RawValidationError(f"{label}: {bad_vols} invalid volume row(s)")
 
             stats = con.execute(
                 f"""
@@ -279,7 +285,7 @@ def validate_raw(
             for sym, row_count, min_ts, max_ts, vol_warn_count in stats:
                 by_symbol[str(sym)].append(
                     _FileSymbolRange(
-                        file_name=path.name,
+                        file_idx=idx,
                         rows=int(row_count),
                         min_ts=min_ts,
                         max_ts=max_ts,
@@ -292,19 +298,20 @@ def validate_raw(
     total_rows = 0
 
     for sym in sorted(by_symbol.keys()):
-        entries = sorted(by_symbol[sym], key=lambda e: (e.min_ts, e.max_ts, e.file_name))
+        entries = sorted(by_symbol[sym], key=lambda e: (e.min_ts, e.max_ts, e.file_idx))
         prev_max: datetime | None = None
-        prev_name = ""
+        prev_label = ""
         sym_rows_total = 0
         sym_warn_total = 0
         for entry in entries:
+            cur_label = f"raw_file[{entry.file_idx}]"
             if prev_max is not None and entry.min_ts <= prev_max:
                 raise RawValidationError(
                     f"cross-file overlap or duplicate (symbol, ts) for symbol={sym} "
-                    f"between {prev_name} and {entry.file_name}"
+                    f"between {prev_label} and {cur_label}"
                 )
             prev_max = entry.max_ts
-            prev_name = entry.file_name
+            prev_label = cur_label
             sym_rows_total += entry.rows
             sym_warn_total += entry.vol_warn_count
 

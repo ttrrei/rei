@@ -63,8 +63,8 @@ def aggregate(
     if not paths:
         return _empty_base_table()
 
-    for path in paths:
-        validate_file_schema(path)
+    for idx, path in enumerate(paths):
+        validate_file_schema(path, _label=f"raw_file[{idx}]")
 
     period_us = period_min * 60 * 1_000_000
     where_clause = " WHERE symbol = ?" if symbol is not None else ""
@@ -78,7 +78,7 @@ def aggregate(
             bid_open, bid_high, bid_low, bid_close,
             ask_open, ask_high, ask_low, ask_close,
             mid_open, mid_high, mid_low, mid_close,
-            CASE WHEN isnan(volume) THEN NULL ELSE volume END AS volume
+            CASE WHEN NOT isfinite(volume) AND NOT isinf(volume) THEN NULL ELSE volume END AS volume
         FROM read_parquet({_quote_literal(p.resolve().as_posix())}){where_clause}
         """
         for p in paths

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import re
 import subprocess
@@ -21,9 +22,16 @@ import yaml
 
 from data_layer.config import REPO_ROOT, Config, ConfigError, _StrictConfigLoader, load_config, redact
 from data_layer.constants import PERIODS
-from data_layer.duckdb_util import DEFAULT_MEMORY_LIMIT, DEFAULT_THREADS, _quote_ident, _quote_literal, open_duckdb
+from data_layer.duckdb_util import (
+    DEFAULT_MEMORY_LIMIT,
+    DEFAULT_THREADS,
+    _quote_ident,
+    _quote_literal,
+    file_lock,
+    open_duckdb,
+)
 from data_layer.features import CustomFeatureSpec
-from data_layer.talib_registry import BASE_COLUMNS, EXCLUDED, YAML_RESERVED, all_column_names
+from data_layer.talib_registry import BASE_COLUMNS, EXCLUDED, TALIB_REGISTRY, YAML_RESERVED, all_column_names
 from data_layer.validate_raw import BASE_NUMERIC_COLUMNS
 
 _BUILD_ID_RE = re.compile(r"[0-9a-f]{12}")
@@ -57,8 +65,132 @@ _BASE_NUMERIC_SET = frozenset(BASE_NUMERIC_COLUMNS)
 _BASE_1H_SET = frozenset(f"{c}_1h" for c in BASE_NUMERIC_COLUMNS)
 _SHIFT_FUNCS = frozenset({"shift", "diff", "pct_change"})
 _CALL_ONLY_METHODS = frozenset({"rolling", "ewm", "shift", "diff", "pct_change", "fillna"})
-_EWM_ALLOWED_KWARGS = frozenset({"span", "adjust", "min_periods", "ignore_na"})
+_EWM_ALLOWED_KWARGS = frozenset({"span", "adjust"})
 _EWM_FORBIDDEN_KWARGS = frozenset({"alpha", "com", "halflife"})
+_ALLOWED_BUILTINS = frozenset({"len", "max", "min", "abs", "float", "int", "sum", "round"})
+_ALLOWED_NP_ATTRS = frozenset(
+    {
+        "abs",
+        "add",
+        "all",
+        "any",
+        "argmax",
+        "argmin",
+        "array",
+        "asarray",
+        "ascontiguousarray",
+        "ceil",
+        "clip",
+        "concatenate",
+        "copy",
+        "cos",
+        "diff",
+        "divide",
+        "exp",
+        "float32",
+        "float64",
+        "floor",
+        "full",
+        "full_like",
+        "int64",
+        "isfinite",
+        "isinf",
+        "isnan",
+        "log",
+        "log10",
+        "log1p",
+        "maximum",
+        "mean",
+        "median",
+        "minimum",
+        "multiply",
+        "nan",
+        "nanmax",
+        "nanmean",
+        "nanmedian",
+        "nanmin",
+        "nanpercentile",
+        "nanquantile",
+        "nanstd",
+        "nanvar",
+        "ones",
+        "ones_like",
+        "percentile",
+        "power",
+        "quantile",
+        "ravel",
+        "reshape",
+        "round",
+        "sign",
+        "sin",
+        "sqrt",
+        "square",
+        "std",
+        "subtract",
+        "sum",
+        "tan",
+        "tanh",
+        "var",
+        "where",
+        "zeros",
+        "zeros_like",
+    }
+)
+_ALLOWED_PD_ATTRS = frozenset(
+    {
+        "DataFrame",
+        "Index",
+        "RangeIndex",
+        "Series",
+        "concat",
+        "isna",
+        "isnull",
+        "notna",
+        "notnull",
+    }
+)
+_ALLOWED_MATH_ATTRS = frozenset(
+    {
+        "acos",
+        "asin",
+        "atan",
+        "atan2",
+        "ceil",
+        "copysign",
+        "cos",
+        "cosh",
+        "erf",
+        "erfc",
+        "exp",
+        "expm1",
+        "fabs",
+        "floor",
+        "fmod",
+        "hypot",
+        "isfinite",
+        "isinf",
+        "isnan",
+        "ldexp",
+        "log",
+        "log10",
+        "log1p",
+        "log2",
+        "pi",
+        "pow",
+        "sin",
+        "sinh",
+        "sqrt",
+        "tan",
+        "tanh",
+        "trunc",
+    }
+)
+_ALLOWED_MODULE_ATTRS: dict[str, frozenset[str]] = {
+    "math": _ALLOWED_MATH_ATTRS,
+    "numpy": _ALLOWED_NP_ATTRS,
+    "pandas": _ALLOWED_PD_ATTRS,
+    "talib": frozenset(TALIB_REGISTRY.keys()),
+}
 
 _FORBIDDEN_BUILTINS = frozenset(
     {
@@ -76,13 +208,49 @@ _FORBIDDEN_BUILTINS = frozenset(
         "dir",
         "breakpoint",
         "input",
+        "print",
         "type",
         "object",
         "slice",
+        "os",
+        "subprocess",
+        "pickle",
+        "f2py",
+        "builtins",
+        "dump",
+        "dumps",
+        "load",
+        "loads",
     }
 )
 _UNPREFIXED_NUMPY_IO = frozenset(
     {"save", "savez", "savez_compressed", "savetxt", "load", "loadtxt", "genfromtxt", "fromregex"}
+)
+_FORBIDDEN_FRAME_ATTRS = frozenset(
+    {
+        "gi_frame",
+        "gi_code",
+        "gi_yieldfrom",
+        "cr_frame",
+        "cr_code",
+        "cr_await",
+        "ag_frame",
+        "ag_code",
+        "ag_await",
+        "f_builtins",
+        "f_globals",
+        "f_locals",
+        "f_back",
+        "f_code",
+        "tb_frame",
+        "tb_next",
+        "func_globals",
+        "func_code",
+        "func_closure",
+        "co_consts",
+        "im_func",
+        "im_self",
+    }
 )
 _FORBIDDEN_NAMES = frozenset(
     {
@@ -106,6 +274,16 @@ _FORBIDDEN_NAMES = frozenset(
         "cumprod",
         "cummax",
         "cummin",
+        "nancumsum",
+        "nancumprod",
+        "accumulate",
+        "arange",
+        "apply",
+        "transform",
+        "map",
+        "applymap",
+        "agg",
+        "pipe",
         "expanding",
         "resample",
         "groupby",
@@ -132,11 +310,13 @@ _FORBIDDEN_NAMES = frozenset(
         "modules",
         "testing",
         "format",
+        "format_map",
+        "backfill",
         "open_memmap",
         "write_array",
     }
 )
-_ALL_FORBIDDEN = _FORBIDDEN_BUILTINS | _FORBIDDEN_NAMES | _UNPREFIXED_NUMPY_IO | EXCLUDED
+_ALL_FORBIDDEN = _FORBIDDEN_BUILTINS | _FORBIDDEN_NAMES | _FORBIDDEN_FRAME_ATTRS | _UNPREFIXED_NUMPY_IO | EXCLUDED
 
 _TALIB_PERIOD_PARAMS = frozenset(
     {
@@ -199,6 +379,14 @@ class GateValidationError(ValueError):
         self.failed_gate = failed_gate
 
 
+class CustomSubprocessError(RuntimeError):
+    """Raised when an isolated custom feature compute subprocess fails."""
+
+    def __init__(self, message: str, *, error_type: str = "RuntimeError") -> None:
+        super().__init__(message)
+        self.error_type = error_type
+
+
 @dataclass(frozen=True)
 class GateResult:
     """Result of Gate 1–4 validation."""
@@ -208,6 +396,7 @@ class GateResult:
     reason: str | None = None
     meta: dict[str, Any] | None = None
     note: str | None = None
+    is_custom_conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -248,12 +437,138 @@ def _prescan_forbidden_text(source: str) -> str | None:
     return None
 
 
-class _Gate1Visitor(ast.NodeVisitor):
-    """Single AST NodeVisitor enforcing Gate 1 import, attribute, slice, and call rules."""
+def _check_slice_expr(slice_node: ast.AST) -> str | None:
+    if isinstance(slice_node, ast.Tuple):
+        for elt in slice_node.elts:
+            err = _check_slice_expr(elt)
+            if err is not None:
+                return err
+        return None
+    if isinstance(slice_node, ast.Slice) and slice_node.step is not None:
+        val = _is_strict_int(slice_node.step)
+        if val is None or val <= 0:
+            return "slice step must be a positive integer literal"
+    return None
 
-    def __init__(self, call_func_ids: set[int]) -> None:
+
+def _check_gate1_call(
+    node: ast.Call,
+    np_aliases: set[str],
+    np_diff_aliases: set[str],
+    imported_syms: set[str],
+) -> str | None:
+    if not isinstance(node.func, (ast.Name, ast.Attribute)):
+        return "dynamic call target is not allowed"
+    if isinstance(node.func, ast.Name):
+        if node.func.id not in _ALLOWED_BUILTINS and node.func.id not in imported_syms:
+            return f"disallowed call target '{node.func.id}'"
+        name = node.func.id
+    else:
+        name = node.func.attr
+    has_varkw = any(kw.arg is None for kw in node.keywords)
+    has_vararg = any(isinstance(arg, ast.Starred) for arg in node.args)
+    if name == "fillna":
+        if has_vararg or has_varkw or len(node.args) > 1 or any(kw.arg == "method" for kw in node.keywords):
+            return "fillna(method=...), positional method, *args, and **kwargs are not allowed"
+    if name == "rolling":
+        if has_vararg or has_varkw:
+            return "rolling() *args/**kwargs is not allowed"
+        if len(node.args) >= 3 and not (isinstance(node.args[2], ast.Constant) and node.args[2].value is False):
+            return "rolling() positional center must be False"
+        for kw in node.keywords:
+            if kw.arg == "center" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                return "rolling(center=True) is not allowed"
+    is_np_diff = (
+        name == "diff"
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in np_aliases
+    ) or (isinstance(node.func, ast.Name) and node.func.id in np_diff_aliases)
+    if is_np_diff:
+        if has_vararg or has_varkw:
+            return "diff() *args/**kwargs is not allowed"
+        if any(kw.arg in ("prepend", "append") for kw in node.keywords):
+            return "np.diff() prepend/append kwargs are not allowed"
+        if len(node.args) >= 2:
+            k = _is_strict_int(node.args[1])
+            if k is None or k <= 0:
+                return "np.diff() n must be a positive integer literal"
+        for kw in node.keywords:
+            if kw.arg == "n":
+                k = _is_strict_int(kw.value)
+                if k is None or k <= 0:
+                    return "np.diff(n=...) must be a positive integer literal"
+    elif name in _SHIFT_FUNCS:
+        if has_vararg or has_varkw:
+            return f"{name}() *args/**kwargs is not allowed"
+        if node.args:
+            k = _is_strict_int(node.args[0])
+            if k is None or k <= 0:
+                return f"{name}() period must be a positive integer literal"
+        for kw in node.keywords:
+            if kw.arg == "periods":
+                k = _is_strict_int(kw.value)
+                if k is None or k <= 0:
+                    return f"{name}(periods=...) must be a positive integer literal"
+    return None
+
+
+def _collect_gate1_bindings(tree: ast.AST) -> tuple[set[int], set[int], dict[str, str], set[str], set[str], set[str]]:
+    call_func_ids: set[int] = set()
+    attr_val_ids: set[int] = set()
+    mod_aliases: dict[str, str] = {}
+    np_aliases: set[str] = set()
+    np_diff_aliases: set[str] = set()
+    imported_syms: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            call_func_ids.add(id(node.func))
+        elif isinstance(node, ast.Attribute):
+            attr_val_ids.add(id(node.value))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in ALLOWED_IMPORTS:
+                    bound = alias.asname or alias.name
+                    mod_aliases[bound] = alias.name
+                    if alias.name == "numpy":
+                        np_aliases.add(bound)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in ALLOWED_IMPORTS:
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                imported_syms.add(bound)
+                if node.module == "numpy" and alias.name == "diff":
+                    np_diff_aliases.add(bound)
+    return call_func_ids, attr_val_ids, mod_aliases, np_aliases, np_diff_aliases, imported_syms
+
+
+def _has_meta_ref_in_compute(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "compute":
+            for sub in ast.walk(ast.Module(body=node.body, type_ignores=[])):
+                if isinstance(sub, ast.Name) and sub.id == "META":
+                    return True
+    return False
+
+
+class _Gate1Visitor(ast.NodeVisitor):
+    """Single AST NodeVisitor enforcing Gate 1 import, attribute, slice, loop, and call rules."""
+
+    def __init__(
+        self,
+        call_func_ids: set[int],
+        attr_val_ids: set[int],
+        mod_aliases: dict[str, str],
+        np_aliases: set[str],
+        np_diff_aliases: set[str],
+        imported_syms: set[str],
+    ) -> None:
         self.error: str | None = None
         self.call_func_ids = call_func_ids
+        self.attr_val_ids = attr_val_ids
+        self.mod_aliases = mod_aliases
+        self.np_aliases = np_aliases
+        self.np_diff_aliases = np_diff_aliases
+        self.imported_syms = imported_syms
 
     def _fail(self, msg: str) -> None:
         if self.error is None:
@@ -261,86 +576,63 @@ class _Gate1Visitor(ast.NodeVisitor):
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            parts = alias.name.split(".")
-            if parts[0] not in ALLOWED_IMPORTS:
+            if alias.name not in ALLOWED_IMPORTS:
                 self._fail(f"disallowed import '{alias.name}'")
-            for part in parts[1:]:
-                if part.startswith("_") or _is_bad_token(part):
-                    self._fail(f"forbidden import path '{alias.name}'")
-            if alias.asname and (alias.asname.startswith("__") or _is_bad_token(alias.asname)):
+            if alias.asname and (alias.asname.startswith("_") or _is_bad_token(alias.asname)):
                 self._fail(f"forbidden import alias '{alias.asname}'")
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        if node.level > 0 or not node.module:
-            self._fail("relative import is not allowed")
+        if node.level > 0 or not node.module or node.module not in ALLOWED_IMPORTS:
+            self._fail(f"disallowed import from '{node.module or ''}'")
             return
-        parts = node.module.split(".")
-        if parts[0] not in ALLOWED_IMPORTS:
-            self._fail(f"disallowed import from '{node.module}'")
-        for part in parts[1:]:
-            if part.startswith("_") or _is_bad_token(part):
-                self._fail(f"forbidden import module '{node.module}'")
+        allowed_syms = _ALLOWED_MODULE_ATTRS[node.module]
         for alias in node.names:
-            if alias.name == "*":
-                self._fail("wildcard import '*' is not allowed")
-            elif alias.name.startswith("_") or _is_bad_token(alias.name):
+            if alias.name == "*" or alias.name.startswith("_") or _is_bad_token(alias.name):
                 self._fail(f"forbidden imported symbol '{alias.name}'")
-            if alias.asname and (alias.asname.startswith("__") or _is_bad_token(alias.asname)):
+            elif alias.name not in allowed_syms:
+                self._fail(f"disallowed imported symbol '{alias.name}' from '{node.module}'")
+            if alias.asname and (alias.asname.startswith("_") or _is_bad_token(alias.asname)):
                 self._fail(f"forbidden import alias '{alias.asname}'")
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
         if node.id.startswith("__") or _is_bad_token(node.id):
             self._fail(f"forbidden identifier '{node.id}'")
+        elif node.id in self.mod_aliases and not (isinstance(node.ctx, ast.Load) and id(node) in self.attr_val_ids):
+            self._fail(f"module alias '{node.id}' must only be accessed as an attribute target")
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if node.attr.startswith("_") or _is_bad_token(node.attr):
             self._fail(f"forbidden attribute '{node.attr}'")
+        elif isinstance(node.value, ast.Name) and node.value.id in self.mod_aliases:
+            mod_name = self.mod_aliases[node.value.id]
+            if node.attr not in _ALLOWED_MODULE_ATTRS[mod_name]:
+                self._fail(f"disallowed attribute '{node.attr}' on module '{mod_name}'")
         elif node.attr in _CALL_ONLY_METHODS and id(node) not in self.call_func_ids:
             self._fail(f"method '{node.attr}' must be called directly")
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
-        if isinstance(node.slice, ast.Slice) and node.slice.step is not None:
-            val = _is_strict_int(node.slice.step)
-            if val is None or val <= 0:
-                self._fail("slice step must be a positive integer literal")
+        err = _check_slice_expr(node.slice)
+        if err is not None:
+            self._fail(err)
         self.generic_visit(node)
 
+    def visit_For(self, node: ast.For) -> None:
+        self._fail("for loop is not allowed")
+
+    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
+        self._fail("async for loop is not allowed")
+
+    def visit_While(self, node: ast.While) -> None:
+        self._fail("while loop is not allowed")
+
     def visit_Call(self, node: ast.Call) -> None:
-        if not isinstance(node.func, (ast.Name, ast.Attribute)):
-            self._fail("dynamic call target is not allowed")
-        name = (
-            node.func.attr
-            if isinstance(node.func, ast.Attribute)
-            else (node.func.id if isinstance(node.func, ast.Name) else "")
-        )
-        has_varkw = any(kw.arg is None for kw in node.keywords)
-        has_vararg = any(isinstance(arg, ast.Starred) for arg in node.args)
-        if name == "fillna" and (has_vararg or has_varkw or any(kw.arg == "method" for kw in node.keywords)):
-            self._fail("fillna(method=...), *args, and **kwargs are not allowed")
-        if name == "rolling":
-            if has_vararg or has_varkw:
-                self._fail("rolling() *args/**kwargs is not allowed")
-            if len(node.args) >= 3 and not (isinstance(node.args[2], ast.Constant) and node.args[2].value is False):
-                self._fail("rolling() positional center must be False")
-            for kw in node.keywords:
-                if kw.arg == "center" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
-                    self._fail("rolling(center=True) is not allowed")
-        if name in _SHIFT_FUNCS:
-            if has_vararg or has_varkw:
-                self._fail(f"{name}() *args/**kwargs is not allowed")
-            if node.args:
-                k = _is_strict_int(node.args[0])
-                if k is None or k <= 0:
-                    self._fail(f"{name}() period must be a positive integer literal")
-            for kw in node.keywords:
-                if kw.arg == "periods":
-                    k = _is_strict_int(kw.value)
-                    if k is None or k <= 0:
-                        self._fail(f"{name}(periods=...) must be a positive integer literal")
+        err = _check_gate1_call(node, self.np_aliases, self.np_diff_aliases, self.imported_syms)
+        if err is not None:
+            self._fail(err)
         self.generic_visit(node)
 
 
@@ -360,8 +652,10 @@ def check_gate1(source: str) -> GateResult:
             failed_gate="gate_1",
             reason=f"AST node count {node_count} exceeds limit {MAX_AST_NODES}",
         )
-    call_func_ids = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
-    visitor = _Gate1Visitor(call_func_ids)
+    if _has_meta_ref_in_compute(tree):
+        return GateResult(ok=False, failed_gate="gate_1", reason="META must not be referenced inside compute()")
+    bindings = _collect_gate1_bindings(tree)
+    visitor = _Gate1Visitor(*bindings)
     visitor.visit(tree)
     if visitor.error is not None:
         return GateResult(ok=False, failed_gate="gate_1", reason=visitor.error)
@@ -404,8 +698,8 @@ def _parse_md_header(md_text: str) -> tuple[dict[str, Any] | None, str | None, s
         return None, None, "markdown must start with a ```yaml fenced block"
     try:
         parsed = yaml.load(m.group(1), Loader=_StrictConfigLoader)
-    except (ConfigError, yaml.YAMLError) as exc:
-        return None, None, f"invalid markdown YAML header: {exc}"
+    except (ConfigError, yaml.YAMLError, ValueError) as exc:
+        return None, None, f"invalid markdown YAML header: {type(exc).__name__}"
     if not isinstance(parsed, dict):
         return None, None, "markdown YAML header root must be a mapping"
     keys = set(parsed.keys())
@@ -424,21 +718,40 @@ def _parse_md_header(md_text: str) -> tuple[dict[str, Any] | None, str | None, s
 
 def _extract_py_meta(tree: ast.Module) -> tuple[dict[str, Any] | None, str | None]:
     meta_nodes: list[ast.AST] = []
-    has_compute = False
+    compute_defs: list[ast.FunctionDef] = []
     for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            continue
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
             t = stmt.targets[0]
             if isinstance(t, ast.Name) and t.id == "META":
                 meta_nodes.append(stmt.value)
+                continue
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "META":
             if stmt.value is not None:
                 meta_nodes.append(stmt.value)
+                continue
         elif isinstance(stmt, ast.FunctionDef) and stmt.name == "compute":
-            has_compute = True
+            compute_defs.append(stmt)
+            continue
+        return None, f"disallowed top-level statement '{type(stmt).__name__}'"
     if len(meta_nodes) != 1:
         return None, "source must define exactly one top-level META dict"
-    if not has_compute:
-        return None, "source must define top-level compute(df)"
+    if len(compute_defs) != 1:
+        return None, "source must define exactly one top-level compute(df)"
+    fn = compute_defs[0]
+    args = fn.args
+    if (
+        fn.decorator_list
+        or args.posonlyargs
+        or len(args.args) != 1
+        or args.vararg is not None
+        or args.kwonlyargs
+        or args.kwarg is not None
+        or args.defaults
+        or args.kw_defaults
+    ):
+        return None, "compute(df) must accept exactly one positional parameter with no defaults or decorators"
     try:
         meta_val = ast.literal_eval(meta_nodes[0])
     except (ValueError, TypeError, SyntaxError):
@@ -516,7 +829,12 @@ def _check_gate2_calls(
         if talib_func is not None:
             if any(isinstance(arg, ast.Starred) for arg in node.args):
                 return f"talib.{talib_func}: *args is not allowed"
+            if talib_func not in TALIB_REGISTRY:
+                return f"talib.{talib_func}: disallowed or excluded TA-Lib function"
             sig = _talib_sig_params(talib_func)
+            if sig is None:
+                return f"talib.{talib_func}: unable to inspect signature (fail-closed)"
+            passed_kw_names: set[str] = set()
             for kw in node.keywords:
                 if kw.arg is None:
                     return f"talib.{talib_func}: **kwargs is not allowed"
@@ -525,18 +843,29 @@ def _check_gate2_calls(
                 val = _is_strict_int(kw.value)
                 if val is None or val not in allowed_periods:
                     return f"talib.{talib_func}: period '{kw.arg}' must be an int literal in PERIODS"
-            if sig is not None:
-                for idx, arg in enumerate(node.args):
-                    if idx >= len(sig):
-                        return f"talib.{talib_func}: too many positional arguments"
-                    ptype, pname = sig[idx]
-                    if ptype == "ndarray":
-                        continue
-                    if pname not in _TALIB_PERIOD_PARAMS:
-                        return f"talib.{talib_func}: non-period argument '{pname}' is not allowed"
-                    val = _is_strict_int(arg)
-                    if val is None or val not in allowed_periods:
-                        return f"talib.{talib_func}: positional period '{pname}' must be an int literal in PERIODS"
+                passed_kw_names.add(kw.arg)
+            passed_pos_names: set[str] = set()
+            for idx, arg in enumerate(node.args):
+                if idx >= len(sig):
+                    return f"talib.{talib_func}: too many positional arguments"
+                ptype, pname = sig[idx]
+                if ptype == "ndarray":
+                    continue
+                if pname not in _TALIB_PERIOD_PARAMS:
+                    return f"talib.{talib_func}: non-period argument '{pname}' is not allowed"
+                val = _is_strict_int(arg)
+                if val is None or val not in allowed_periods:
+                    return f"talib.{talib_func}: positional period '{pname}' must be an int literal in PERIODS"
+                if pname in passed_kw_names:
+                    return f"talib.{talib_func}: duplicate period argument '{pname}'"
+                passed_pos_names.add(pname)
+            for ptype, pname in sig:
+                if ptype != "ndarray" and pname in _TALIB_PERIOD_PARAMS:
+                    if pname not in passed_pos_names and pname not in passed_kw_names:
+                        return (
+                            f"talib.{talib_func}: period '{pname}' must be explicitly passed "
+                            f"as an int literal in PERIODS"
+                        )
             continue
 
         call_name = (
@@ -545,7 +874,13 @@ def _check_gate2_calls(
             else (node.func.id if isinstance(node.func, ast.Name) else "")
         )
 
-        if call_name == "rolling":
+        if call_name == "fillna":
+            if any(isinstance(arg, ast.Starred) for arg in node.args):
+                return "fillna() *args is not allowed"
+            if any(kw.arg is None or kw.arg == "method" for kw in node.keywords) or len(node.args) > 1:
+                return "fillna() method argument is not allowed"
+
+        elif call_name == "rolling":
             if any(isinstance(arg, ast.Starred) for arg in node.args):
                 return "rolling() *args is not allowed"
             if any(kw.arg is None for kw in node.keywords):
@@ -673,7 +1008,12 @@ def check_gate2(
         if out in existing_talib_cols or out in talib_1h_cols:
             return GateResult(ok=False, failed_gate="gate_2", reason=f"output '{out}' collides with TA-Lib column")
         if out in existing_custom_cols or f"{out}_1h" in existing_custom_cols:
-            return GateResult(ok=False, failed_gate="gate_2", reason=f"output '{out}' collides with custom feature")
+            return GateResult(
+                ok=False,
+                failed_gate="gate_2",
+                reason=f"output '{out}' collides with custom feature",
+                is_custom_conflict=True,
+            )
 
     depends_on = py_meta["depends_on"]
     if not isinstance(depends_on, list) or not depends_on or not all(isinstance(d, str) for d in depends_on):
@@ -687,6 +1027,9 @@ def check_gate2(
             return GateResult(ok=False, failed_gate="gate_2", reason=f"depends_on must not include '{dep}'")
         if dep not in allowed_deps:
             return GateResult(ok=False, failed_gate="gate_2", reason=f"disallowed dependency '{dep}' for {timeframe}")
+
+    if _has_meta_ref_in_compute(tree):
+        return GateResult(ok=False, failed_gate="gate_2", reason="META must not be referenced inside compute()")
 
     call_err = _check_gate2_calls(tree, warmup_bars=warmup_bars, allowed_periods=allowed_p)
     if call_err is not None:
@@ -726,9 +1069,9 @@ def validate_custom_features_dir(
 
     stems: dict[str, set[str]] = {}
     for entry in sorted(custom_dir.iterdir(), key=lambda p: p.name):
+        _reject_symlink_or_junction(entry, f"custom_features entry '{entry.name}'")
         if entry.name in (".gitkeep", "__pycache__"):
             continue
-        _reject_symlink_or_junction(entry, f"custom_features entry '{entry.name}'")
         if not entry.is_file():
             raise GateValidationError(f"unexpected entry in custom_features: {entry.name}", failed_gate="gate_2")
         if entry.suffix not in (".md", ".py"):
@@ -741,8 +1084,13 @@ def validate_custom_features_dir(
         if stems[name] != {".md", ".py"}:
             raise GateValidationError(f"unpaired custom feature files for '{name}'", failed_gate="gate_2")
         md_path, py_path = validate_feature_paths(custom_dir, name)
-        md_text = md_path.read_text(encoding="utf-8")
-        py_source = py_path.read_text(encoding="utf-8")
+        try:
+            md_bytes = md_path.read_bytes()
+            py_bytes = py_path.read_bytes()
+            md_text = md_bytes.decode("utf-8")
+            py_source = py_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise GateValidationError(f"{name}: feature files must be valid UTF-8", failed_gate="gate_2") from None
 
         g1 = check_gate1(py_source)
         if not g1.ok:
@@ -775,6 +1123,8 @@ def validate_custom_features_dir(
                 note=g2.note,
                 py_path=py_path,
                 md_path=md_path,
+                md_bytes=md_bytes,
+                py_bytes=py_bytes,
             )
         )
     return specs
@@ -785,7 +1135,6 @@ def validate_custom_features_dir(
 # =============================================================================
 
 _WORKER_CODE = r"""
-import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -795,14 +1144,17 @@ import pandas as pd
 
 _WORKER_ERRS = (
     ArithmeticError,
+    AssertionError,
     AttributeError,
     ImportError,
     IndexError,
     KeyError,
     LookupError,
+    MemoryError,
     NameError,
     NotImplementedError,
     OSError,
+    RecursionError,
     RuntimeError,
     SyntaxError,
     TypeError,
@@ -811,31 +1163,254 @@ _WORKER_ERRS = (
 )
 
 
-def _write_result(result_path: Path, ok: bool, failed_gate: str | None, reason: str) -> None:
+class _SchemaValidationError(ValueError):
+    pass
+
+
+class _MissingComputeError(RuntimeError):
+    pass
+
+
+def _write_result(
+    result_path: Path,
+    ok: bool,
+    failed_gate: str | None,
+    reason: str,
+    error_type: str | None = None,
+) -> None:
     payload = {"ok": bool(ok), "failed_gate": failed_gate, "reason": str(reason)}
+    if error_type is not None:
+        payload["error_type"] = str(error_type)
     with result_path.open("w", encoding="utf-8", newline="\n") as fh:
-        json.dump(payload, fh, allow_nan=False, ensure_ascii=False)
+        json.dump(payload, fh, allow_nan=False, ensure_ascii=True)
 
 
 def _validate_df(out: object, outputs: list[str], expected_len: int) -> dict[str, np.ndarray]:
     if not isinstance(out, pd.DataFrame):
-        raise ValueError("gate_3: compute(df) must return a pandas DataFrame")
+        raise _SchemaValidationError("compute(df) must return a pandas DataFrame")
     if list(out.columns) != outputs:
-        raise ValueError(f"gate_3: output columns mismatch (expected={outputs}, got={list(out.columns)})")
+        raise _SchemaValidationError(f"output columns mismatch (expected={outputs}, got={list(out.columns)})")
     if len(out) != expected_len or not out.index.equals(pd.RangeIndex(expected_len)):
-        raise ValueError(f"gate_3: output index must align with RangeIndex({expected_len})")
+        raise _SchemaValidationError(f"output index must align with RangeIndex({expected_len})")
     arrays: dict[str, np.ndarray] = {}
     for col in outputs:
         series = out[col]
         if pd.api.types.is_bool_dtype(series.dtype):
-            raise ValueError(f"gate_3: column '{col}' returned bool dtype")
+            raise _SchemaValidationError(f"column '{col}' returned bool dtype")
         if series.dtype != np.float64:
-            raise ValueError(f"gate_3: column '{col}' returned {series.dtype} (expected float64)")
+            raise _SchemaValidationError(f"column '{col}' returned {series.dtype} (expected float64)")
         arr = np.ascontiguousarray(series.to_numpy(dtype=np.float64), dtype=np.float64)
         if np.isinf(arr).any():
-            raise ValueError(f"gate_3: column '{col}' produced inf")
+            raise _SchemaValidationError(f"column '{col}' produced inf")
         arrays[col] = arr
     return arrays
+
+
+def _compile_compute(py_path: Path):
+    src_bytes = py_path.read_bytes()
+    return compile(src_bytes, "<custom>", "exec")
+
+
+def _invoke_compute(code, df: pd.DataFrame) -> object:
+    ns: dict[str, object] = {}
+    exec(code, ns)
+    ns.pop("META", None)
+    fn = ns.get("compute")
+    if not callable(fn):
+        raise _MissingComputeError("module does not define callable compute(df)")
+    return fn(df)
+
+
+def _even_odd_pair(warmup_bars: int, n: int, rng: np.random.Generator) -> list[int]:
+    lo = warmup_bars + 1
+    hi = n - 2
+    if lo > hi:
+        return [lo] if lo < n else []
+    base_cut = int(rng.integers(lo, hi + 1))
+    even_cut = base_cut if base_cut % 2 == 0 else (base_cut + 1 if base_cut + 1 <= hi else base_cut - 1)
+    pair: list[int] = []
+    if lo <= even_cut < n:
+        pair.append(even_cut)
+    if lo <= even_cut + 1 < n:
+        pair.append(even_cut + 1)
+    return pair
+
+
+def _run_compute_mode(code, npz_path: Path, meta: dict[str, object], result_path: Path) -> None:
+    depends_on = [str(d) for d in meta["depends_on"]]
+    outputs = [str(o) for o in meta["outputs"]]
+    warmup_bars = int(meta["warmup_bars"])
+    verify_causal = bool(meta.get("verify_causal", True))
+    out_npz_path = Path(str(meta["out_npz_path"]))
+
+    with np.load(npz_path, allow_pickle=False) as data:
+        cols = {dep: np.ascontiguousarray(data[dep], dtype=np.float64) for dep in depends_on}
+
+    n = len(cols[depends_on[0]])
+    df_full = pd.DataFrame({dep: cols[dep].copy() for dep in depends_on}, index=pd.RangeIndex(n))
+    full_arrays = _validate_df(_invoke_compute(code, df_full), outputs, n)
+
+    if verify_causal and n > warmup_bars + 1:
+        rng = np.random.default_rng(20250101)
+        cut_set: set[int] = set(_even_odd_pair(warmup_bars, n, rng))
+        for frac in (0.5, 0.8):
+            c = int(n * frac)
+            if warmup_bars < c < n:
+                cut_set.add(c)
+        cuts = sorted(cut_set)[:4]
+        for cut in cuts:
+            df_trunc = pd.DataFrame({dep: cols[dep][:cut].copy() for dep in depends_on}, index=pd.RangeIndex(cut))
+            trunc_out = _validate_df(_invoke_compute(code, df_trunc), outputs, cut)
+            for col in outputs:
+                ref = full_arrays[col][:cut]
+                ref_nan = np.isnan(ref)
+                cmp_arr = trunc_out[col]
+                if not np.array_equal(ref_nan, np.isnan(cmp_arr)):
+                    _write_result(result_path, False, "custom", "CausalLeakError", "CausalLeakError")
+                    return
+                fin = ~ref_nan
+                if fin.any():
+                    delta = float(np.max(np.abs(ref[fin] - cmp_arr[fin])))
+                    if delta != 0.0:
+                        _write_result(result_path, False, "custom", "CausalLeakError", "CausalLeakError")
+                        return
+
+    np.savez(out_npz_path, **full_arrays)
+    _write_result(result_path, True, None, "ok")
+
+
+def _run_gate_mode(code, npz_path: Path, meta: dict[str, object], result_path: Path) -> None:
+    depends_on = [str(d) for d in meta["depends_on"]]
+    outputs = [str(o) for o in meta["outputs"]]
+    warmup_bars = int(meta["warmup_bars"])
+    symbols = [str(s) for s in meta["symbols"]]
+    min_nunique = int(meta["min_nunique"])
+
+    samples: list[tuple[str, dict[str, np.ndarray]]] = []
+    with np.load(npz_path, allow_pickle=False) as data:
+        for idx, sym in enumerate(symbols):
+            cols = {dep: np.ascontiguousarray(data[f"s{idx}__{dep}"], dtype=np.float64) for dep in depends_on}
+            samples.append((sym, cols))
+
+    for sym, cols in samples:
+        n = len(cols[depends_on[0]])
+        df_full = pd.DataFrame({dep: cols[dep].copy() for dep in depends_on}, index=pd.RangeIndex(n))
+        full_arrays = _validate_df(_invoke_compute(code, df_full), outputs, n)
+
+        for col in outputs:
+            tail = full_arrays[col][warmup_bars:]
+            if np.isnan(tail).any():
+                _write_result(result_path, False, "gate_3", f"{sym}/{col}: NaN after warmup_bars={warmup_bars}")
+                return
+            nuniq = int(pd.Series(tail).nunique(dropna=True))
+            if nuniq <= min_nunique:
+                _write_result(
+                    result_path,
+                    False,
+                    "gate_3",
+                    f"{sym}/{col}: nunique={nuniq} must be > {min_nunique} after warmup",
+                )
+                return
+
+        cut_rng = np.random.default_rng(20250101)
+        cut_set = {c for c in (max(1, warmup_bars // 2), int(n * 0.3), int(n * 0.6), int(n * 0.9)) if 0 < c < n}
+        for c in _even_odd_pair(warmup_bars, n, cut_rng):
+            if 0 < c < n:
+                cut_set.add(c)
+        cuts = sorted(cut_set)
+        if not any(c > warmup_bars for c in cuts):
+            _write_result(
+                result_path,
+                False,
+                "insufficient_sample",
+                f"{sym}: no cut > warmup_bars={warmup_bars}",
+            )
+            return
+
+        rng = np.random.default_rng(20250101)
+        for cut in cuts:
+            small_data: dict[str, np.ndarray] = {}
+            big_data: dict[str, np.ndarray] = {}
+            for dep in depends_on:
+                base_arr = cols[dep]
+                s_arr = base_arr.copy()
+                tail_s = s_arr[cut:]
+                fin_s = ~np.isnan(tail_s)
+                scale = np.where(np.abs(tail_s) > 0.0, np.abs(tail_s) * 0.01, 0.01)
+                perturbed = tail_s + rng.normal(0.0, 1.0, size=len(tail_s)) * scale
+                if dep == "volume":
+                    perturbed = np.maximum(perturbed, 0.0)
+                s_arr[cut:] = np.where(fin_s, perturbed, tail_s)
+                small_data[dep] = s_arr
+
+                b_arr = base_arr.copy()
+                b_arr[cut:] = b_arr[cut:] * 10.0
+                big_data[dep] = b_arr
+
+            small_out = _validate_df(
+                _invoke_compute(code, pd.DataFrame(small_data, index=pd.RangeIndex(n))), outputs, n
+            )
+            big_out = _validate_df(
+                _invoke_compute(code, pd.DataFrame(big_data, index=pd.RangeIndex(n))), outputs, n
+            )
+
+            for col in outputs:
+                ref = full_arrays[col][:cut]
+                ref_nan = np.isnan(ref)
+                fin = ~ref_nan
+                for label, cmp_arr in (("small_perturb", small_out[col][:cut]), ("large_x10", big_out[col][:cut])):
+                    if not np.array_equal(ref_nan, np.isnan(cmp_arr)):
+                        _write_result(
+                            result_path, False, "gate_4", f"{sym}/{col}: {label} NaN mask mismatch at cut={cut}"
+                        )
+                        return
+                    if fin.any():
+                        delta = float(np.max(np.abs(ref[fin] - cmp_arr[fin])))
+                        if delta != 0.0:
+                            _write_result(
+                                result_path,
+                                False,
+                                "gate_4",
+                                f"{sym}/{col}: {label} causal leak at cut={cut} (max_delta={delta:.3e})",
+                            )
+                            return
+
+            if cut > warmup_bars:
+                df_trunc = pd.DataFrame(
+                    {dep: cols[dep][:cut].copy() for dep in depends_on},
+                    index=pd.RangeIndex(cut),
+                )
+                trunc_out = _validate_df(_invoke_compute(code, df_trunc), outputs, cut)
+                for col in outputs:
+                    ref = full_arrays[col][:cut]
+                    ref_nan = np.isnan(ref)
+                    cmp_arr = trunc_out[col]
+                    if not np.array_equal(ref_nan, np.isnan(cmp_arr)):
+                        _write_result(
+                            result_path, False, "gate_4", f"{sym}/{col}: truncation NaN mask mismatch at cut={cut}"
+                        )
+                        return
+                    fin = ~ref_nan
+                    n_fin = int(np.count_nonzero(fin))
+                    if n_fin <= 0:
+                        _write_result(
+                            result_path,
+                            False,
+                            "gate_4",
+                            f"{sym}/{col}: truncation has zero finite overlap at cut={cut}",
+                        )
+                        return
+                    delta = float(np.max(np.abs(ref[fin] - cmp_arr[fin])))
+                    if delta != 0.0:
+                        _write_result(
+                            result_path,
+                            False,
+                            "gate_4",
+                            f"{sym}/{col}: truncation causal leak at cut={cut} (max_delta={delta:.3e})",
+                        )
+                        return
+
+    _write_result(result_path, True, None, "ok")
 
 
 def main() -> None:
@@ -843,148 +1418,30 @@ def main() -> None:
     py_path = Path(sys.argv[2])
     meta_path = Path(sys.argv[3])
     result_path = Path(sys.argv[4])
-
+    mode = "gate"
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        feature_name = str(meta["name"])
-        depends_on = [str(d) for d in meta["depends_on"]]
-        outputs = [str(o) for o in meta["outputs"]]
-        warmup_bars = int(meta["warmup_bars"])
-        symbols = [str(s) for s in meta["symbols"]]
-        min_nunique = int(meta["min_nunique"])
-
-        spec = importlib.util.spec_from_file_location(f"_sandbox_feat_{feature_name}", py_path)
-        if spec is None or spec.loader is None:
-            _write_result(result_path, False, "gate_3", "failed to load feature module")
-            return
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        fn = getattr(mod, "compute", None)
-        if not callable(fn):
-            _write_result(result_path, False, "gate_3", "module does not define callable compute(df)")
-            return
-
-        samples: list[tuple[str, dict[str, np.ndarray]]] = []
-        with np.load(npz_path, allow_pickle=False) as data:
-            for idx, sym in enumerate(symbols):
-                cols = {dep: np.ascontiguousarray(data[f"s{idx}__{dep}"], dtype=np.float64) for dep in depends_on}
-                samples.append((sym, cols))
-
-        for sym, cols in samples:
-            n = len(cols[depends_on[0]])
-            df_full = pd.DataFrame({dep: cols[dep].copy() for dep in depends_on}, index=pd.RangeIndex(n))
-            full_arrays = _validate_df(fn(df_full), outputs, n)
-
-            for col in outputs:
-                tail = full_arrays[col][warmup_bars:]
-                if np.isnan(tail).any():
-                    _write_result(result_path, False, "gate_3", f"{sym}/{col}: NaN after warmup_bars={warmup_bars}")
-                    return
-                nuniq = int(pd.Series(tail).nunique(dropna=True))
-                if nuniq <= min_nunique:
-                    _write_result(
-                        result_path,
-                        False,
-                        "gate_3",
-                        f"{sym}/{col}: nunique={nuniq} must be > {min_nunique} after warmup",
-                    )
-                    return
-
-            cuts = sorted(
-                {c for c in (max(1, warmup_bars // 2), int(n * 0.3), int(n * 0.6), int(n * 0.9)) if 0 < c < n}
-            )
-            if not any(c > warmup_bars for c in cuts):
-                _write_result(
-                    result_path,
-                    False,
-                    "insufficient_sample",
-                    f"{sym}: no cut > warmup_bars={warmup_bars}",
-                )
-                return
-
-            rng = np.random.default_rng(20250101)
-            for cut in cuts:
-                small_data: dict[str, np.ndarray] = {}
-                big_data: dict[str, np.ndarray] = {}
-                for dep in depends_on:
-                    base_arr = cols[dep]
-                    s_arr = base_arr.copy()
-                    tail_s = s_arr[cut:]
-                    fin_s = ~np.isnan(tail_s)
-                    scale = np.where(np.abs(tail_s) > 0.0, np.abs(tail_s) * 0.01, 0.01)
-                    perturbed = tail_s + rng.normal(0.0, 1.0, size=len(tail_s)) * scale
-                    if dep == "volume":
-                        perturbed = np.maximum(perturbed, 0.0)
-                    s_arr[cut:] = np.where(fin_s, perturbed, tail_s)
-                    small_data[dep] = s_arr
-
-                    b_arr = base_arr.copy()
-                    b_arr[cut:] = b_arr[cut:] * 10.0
-                    big_data[dep] = b_arr
-
-                small_out = _validate_df(fn(pd.DataFrame(small_data, index=pd.RangeIndex(n))), outputs, n)
-                big_out = _validate_df(fn(pd.DataFrame(big_data, index=pd.RangeIndex(n))), outputs, n)
-
-                for col in outputs:
-                    ref = full_arrays[col][:cut]
-                    ref_nan = np.isnan(ref)
-                    fin = ~ref_nan
-                    for label, cmp_arr in (("small_perturb", small_out[col][:cut]), ("large_x10", big_out[col][:cut])):
-                        if not np.array_equal(ref_nan, np.isnan(cmp_arr)):
-                            _write_result(
-                                result_path, False, "gate_4", f"{sym}/{col}: {label} NaN mask mismatch at cut={cut}"
-                            )
-                            return
-                        if fin.any():
-                            delta = float(np.max(np.abs(ref[fin] - cmp_arr[fin])))
-                            if delta != 0.0:
-                                _write_result(
-                                    result_path,
-                                    False,
-                                    "gate_4",
-                                    f"{sym}/{col}: {label} causal leak at cut={cut} (max_delta={delta:.3e})",
-                                )
-                                return
-
-                if cut > warmup_bars:
-                    df_trunc = df_full.iloc[:cut].copy()
-                    trunc_out = _validate_df(fn(df_trunc), outputs, cut)
-                    for col in outputs:
-                        ref = full_arrays[col][:cut]
-                        ref_nan = np.isnan(ref)
-                        cmp_arr = trunc_out[col]
-                        if not np.array_equal(ref_nan, np.isnan(cmp_arr)):
-                            _write_result(
-                                result_path, False, "gate_4", f"{sym}/{col}: truncation NaN mask mismatch at cut={cut}"
-                            )
-                            return
-                        fin = ~ref_nan
-                        n_fin = int(np.count_nonzero(fin))
-                        if n_fin <= 0:
-                            _write_result(
-                                result_path,
-                                False,
-                                "gate_4",
-                                f"{sym}/{col}: truncation has zero finite overlap at cut={cut}",
-                            )
-                            return
-                        delta = float(np.max(np.abs(ref[fin] - cmp_arr[fin])))
-                        if delta != 0.0:
-                            _write_result(
-                                result_path,
-                                False,
-                                "gate_4",
-                                f"{sym}/{col}: truncation causal leak at cut={cut} (max_delta={delta:.3e})",
-                            )
-                            return
-
-        _write_result(result_path, True, None, "ok")
-    except _WORKER_ERRS as exc:
-        msg = str(exc)
-        if msg.startswith("gate_3:"):
-            _write_result(result_path, False, "gate_3", msg.removeprefix("gate_3:").strip())
+        mode = str(meta.get("mode", "gate"))
+        code = _compile_compute(py_path)
+        if mode == "compute":
+            _run_compute_mode(code, npz_path, meta, result_path)
         else:
-            _write_result(result_path, False, "gate_3", f"{type(exc).__name__}: {msg}")
+            _run_gate_mode(code, npz_path, meta, result_path)
+    except _MissingComputeError:
+        if mode == "compute":
+            _write_result(result_path, False, "custom", "MissingComputeError", "MissingComputeError")
+        else:
+            _write_result(result_path, False, "gate_3", "module does not define callable compute(df)")
+    except _SchemaValidationError as exc:
+        if mode == "compute":
+            _write_result(result_path, False, "custom", str(exc), "ValidationError")
+        else:
+            _write_result(result_path, False, "gate_3", str(exc))
+    except _WORKER_ERRS as exc:
+        if mode == "compute":
+            _write_result(result_path, False, "custom", type(exc).__name__, type(exc).__name__)
+        else:
+            _write_result(result_path, False, "gate_3", type(exc).__name__)
 
 
 if __name__ == "__main__":
@@ -1014,7 +1471,10 @@ def _read_id_strict(path: Path, label: str) -> str:
     """Read a build ID file without .strip() and validate 12 lowercase hex chars."""
     if not path.is_file():
         raise GateValidationError(f"{label} is missing", failed_gate="internal_error")
-    raw = path.read_bytes().decode("utf-8")
+    try:
+        raw = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise GateValidationError(f"{label} is not valid UTF-8", failed_gate="internal_error") from None
     if _BUILD_ID_RE.fullmatch(raw) is None:
         raise GateValidationError(f"{label} is invalid (must be 12 lowercase hex chars)", failed_gate="internal_error")
     return raw
@@ -1052,8 +1512,15 @@ def _validate_dataset_for_check(
     if custom_base_id != base_id:
         raise GateValidationError("CUSTOM_BASE_BUILD_ID != BASE_BUILD_ID", failed_gate="internal_error")
 
+    duckdb_tmp = os.path.abspath(str(wide_dir / "duckdb_tmp"))
     try:
-        with open_duckdb(database=train_db, read_only=True, memory_limit=memory_limit, threads=threads) as con:
+        with open_duckdb(
+            database=train_db,
+            read_only=True,
+            memory_limit=memory_limit,
+            threads=threads,
+            temp_directory=duckdb_tmp,
+        ) as con:
             rows = con.execute("SELECT build_id FROM build_meta").fetchall()
     except (duckdb.Error, ValueError, OSError) as exc:
         raise GateValidationError(
@@ -1075,6 +1542,7 @@ def _sample_train_symbols(
     max_rows: int = _SANDBOX_MAX_ROWS,
     memory_limit: str = DEFAULT_MEMORY_LIMIT,
     threads: int = DEFAULT_THREADS,
+    temp_directory: Path | str | None = None,
 ) -> list[tuple[str, dict[str, np.ndarray]]]:
     """Select alpha-first and max-valid-bar symbols from train.duckdb using projection-only SQL."""
     table = "features_5m" if timeframe == "5m" else "features_1h"
@@ -1082,7 +1550,13 @@ def _sample_train_symbols(
     proj_cols = ", ".join(_quote_ident(d) for d in depends_on)
 
     try:
-        with open_duckdb(database=train_db, read_only=True, memory_limit=memory_limit, threads=threads) as con:
+        with open_duckdb(
+            database=train_db,
+            read_only=True,
+            memory_limit=memory_limit,
+            threads=threads,
+            temp_directory=temp_directory,
+        ) as con:
             alpha_row = con.execute(
                 f"SELECT symbol FROM {table} WHERE {nn_cond} GROUP BY symbol ORDER BY symbol ASC LIMIT 1"
             ).fetchone()
@@ -1143,22 +1617,156 @@ def _sample_train_symbols(
         raise GateValidationError(f"failed sampling {table}: {exc}", failed_gate="internal_error") from None
 
 
+def _validate_timeout(timeout_s: float) -> float:
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s):
+        raise ValueError(f"timeout_s must be finite and positive, got {timeout_s!r}")
+    if timeout_s <= 0:
+        raise ValueError(f"timeout_s must be positive, got {timeout_s!r}")
+    return float(timeout_s)
+
+
+def execute_custom_feature_subprocess(
+    py_bytes: bytes,
+    *,
+    feature_name: str,
+    depends_on: Sequence[str],
+    outputs: Sequence[str],
+    warmup_bars: int,
+    col_arrays: dict[str, np.ndarray],
+    symbol: str,
+    timeout_s: float = 60.0,
+    verify_causal: bool = True,
+) -> dict[str, np.ndarray]:
+    """Execute one custom feature snapshot in an isolated Windows Python subprocess."""
+    timeout = _validate_timeout(timeout_s)
+    deps = [str(d) for d in depends_on]
+    outs = [str(o) for o in outputs]
+
+    with tempfile.TemporaryDirectory(prefix="rei_cf_") as tmp_root:
+        root_p = Path(tmp_root)
+        sandbox_tmp = root_p / "tmp"
+        sandbox_tmp.mkdir(parents=True, exist_ok=True)
+        npz_path = root_p / "input.npz"
+        out_npz_path = root_p / "output.npz"
+        py_snap_path = root_p / "feature.py"
+        meta_path = root_p / "meta.json"
+        result_path = root_p / "result.json"
+
+        py_snap_path.write_bytes(py_bytes)
+        packed = {dep: np.ascontiguousarray(col_arrays[dep], dtype=np.float64) for dep in deps}
+        savez_fn: Any = np.savez
+        savez_fn(npz_path, **packed)
+
+        meta_payload = {
+            "mode": "compute",
+            "name": str(feature_name),
+            "depends_on": deps,
+            "outputs": outs,
+            "warmup_bars": int(warmup_bars),
+            "verify_causal": bool(verify_causal),
+            "out_npz_path": str(out_npz_path),
+        }
+        with meta_path.open("w", encoding="utf-8", newline="\n") as fh:
+            json.dump(meta_payload, fh, allow_nan=False, ensure_ascii=True)
+
+        env = _build_minimal_env(sandbox_tmp)
+        try:
+            cmd = [
+                sys.executable,
+                "-I",
+                "-B",
+                "-X",
+                "utf8",
+                "-c",
+                _WORKER_CODE,
+                str(npz_path),
+                str(py_snap_path),
+                str(meta_path),
+                str(result_path),
+            ]
+            proc = subprocess.run(
+                cmd,
+                timeout=timeout,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                cwd=str(sandbox_tmp),
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise CustomSubprocessError(
+                f"custom feature '{feature_name}' timed out after {timeout}s for symbol={symbol}",
+                error_type="TimeoutExpired",
+            ) from None
+        except OSError as exc:
+            raise CustomSubprocessError(
+                f"custom feature '{feature_name}' subprocess launch failed ({type(exc).__name__}) for symbol={symbol}",
+                error_type=type(exc).__name__,
+            ) from None
+
+        if not result_path.is_file():
+            raise CustomSubprocessError(
+                f"custom feature '{feature_name}' subprocess exited without result "
+                f"(returncode={proc.returncode}) for symbol={symbol}",
+                error_type="SubprocessExitError",
+            )
+        try:
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            raise CustomSubprocessError(
+                f"custom feature '{feature_name}' produced invalid result.json for symbol={symbol}",
+                error_type="ResultDecodeError",
+            ) from None
+        if not isinstance(payload, dict) or "ok" not in payload:
+            raise CustomSubprocessError(
+                f"custom feature '{feature_name}' produced malformed result.json for symbol={symbol}",
+                error_type="ResultMalformedError",
+            )
+        if not bool(payload["ok"]):
+            err_type = str(payload.get("error_type") or "RuntimeError")
+            reason = str(payload.get("reason") or err_type)
+            detail = reason if err_type == "ValidationError" else err_type
+            raise CustomSubprocessError(
+                f"custom feature '{feature_name}' failed ({detail}) for symbol={symbol}",
+                error_type=err_type,
+            )
+        if not out_npz_path.is_file():
+            raise CustomSubprocessError(
+                f"custom feature '{feature_name}' missing output.npz for symbol={symbol}",
+                error_type="OutputMissingError",
+            )
+        try:
+            with np.load(out_npz_path, allow_pickle=False) as out_data:
+                result = {col: np.ascontiguousarray(out_data[col], dtype=np.float64).copy() for col in outs}
+        except (OSError, KeyError, ValueError) as exc:
+            raise CustomSubprocessError(
+                f"custom feature '{feature_name}' failed loading output ({type(exc).__name__}) for symbol={symbol}",
+                error_type=type(exc).__name__,
+            ) from None
+        return result
+
+
 def _run_gate3_gate4_sandbox(
-    py_path: Path,
+    py_bytes: bytes,
     meta: dict[str, Any],
     samples: Sequence[tuple[str, dict[str, np.ndarray]]],
     *,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
 ) -> GateResult:
-    """Execute Gate 3 and Gate 4 in an isolated pure-Windows Python subprocess."""
+    """Execute Gate 3 and Gate 4 in an isolated pure-Windows Python subprocess using a bytes snapshot."""
+    timeout = _validate_timeout(timeout_s)
     depends_on = [str(d) for d in meta["depends_on"]]
     with tempfile.TemporaryDirectory(prefix="rei_gate_") as tmp_root:
         root_p = Path(tmp_root)
         sandbox_tmp = root_p / "tmp"
         sandbox_tmp.mkdir(parents=True, exist_ok=True)
         npz_path = root_p / "sample.npz"
+        py_snap_path = root_p / "feature.py"
         meta_path = root_p / "meta.json"
         result_path = root_p / "result.json"
+
+        py_snap_path.write_bytes(py_bytes)
 
         packed: dict[str, np.ndarray] = {}
         symbols: list[str] = []
@@ -1170,6 +1778,7 @@ def _run_gate3_gate4_sandbox(
         savez_fn(npz_path, **packed)
 
         meta_payload = {
+            "mode": "gate",
             "name": str(meta["name"]),
             "depends_on": depends_on,
             "outputs": [str(o) for o in meta["outputs"]],
@@ -1178,23 +1787,26 @@ def _run_gate3_gate4_sandbox(
             "min_nunique": _MIN_NUNIQUE,
         }
         with meta_path.open("w", encoding="utf-8", newline="\n") as fh:
-            json.dump(meta_payload, fh, allow_nan=False, ensure_ascii=False)
+            json.dump(meta_payload, fh, allow_nan=False, ensure_ascii=True)
 
         env = _build_minimal_env(sandbox_tmp)
         try:
             cmd = [
                 sys.executable,
                 "-I",
+                "-B",
+                "-X",
+                "utf8",
                 "-c",
                 _WORKER_CODE,
                 str(npz_path),
-                str(py_path),
+                str(py_snap_path),
                 str(meta_path),
                 str(result_path),
             ]
             subprocess.run(
                 cmd,
-                timeout=timeout_s,
+                timeout=timeout,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1203,7 +1815,7 @@ def _run_gate3_gate4_sandbox(
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            return GateResult(ok=False, failed_gate="gate_3", reason=f"sandbox timed out after {timeout_s}s")
+            return GateResult(ok=False, failed_gate="gate_3", reason=f"sandbox timed out after {timeout}s")
         except OSError as exc:
             return GateResult(ok=False, failed_gate="gate_3", reason=f"sandbox launch failed: {exc}")
 
@@ -1223,16 +1835,35 @@ def _run_gate3_gate4_sandbox(
         return GateResult(ok=False, failed_gate=fg, reason=reason)
 
 
-def _move_without_overwrite(src_md: Path, src_py: Path, dst_md: Path, dst_py: Path) -> None:
-    """Move paired .md/.py into custom_features/ without overwriting existing targets."""
-    if dst_md.exists() or dst_py.exists():
-        raise GateValidationError(f"target already exists in custom_features: {dst_md.stem}", failed_gate="gate_2")
-    os.rename(src_md, dst_md)
+def _write_exclusive_pair(
+    src_md: Path,
+    src_py: Path,
+    dst_md: Path,
+    dst_py: Path,
+    md_bytes: bytes,
+    py_bytes: bytes,
+) -> None:
+    """Write validated bytes snapshots exclusively into custom_features/, then remove _drafts/ sources."""
+    with dst_md.open("xb") as fh_md:
+        fh_md.write(md_bytes)
     try:
-        os.rename(src_py, dst_py)
+        with dst_py.open("xb") as fh_py:
+            fh_py.write(py_bytes)
     except OSError:
-        if dst_md.exists() and not src_md.exists():
-            os.rename(dst_md, src_md)
+        try:
+            dst_md.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        src_md.unlink()
+        src_py.unlink()
+    except OSError:
+        for dst in (dst_py, dst_md):
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
 
@@ -1245,16 +1876,16 @@ def check_feature(
     workspace_root: Path | None = None,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
 ) -> tuple[CheckFeatureResult, int]:
-    """Validate _drafts/<name>.{md,py} through Gates 1–4 and move into custom_features/ on PASS."""
+    """Validate _drafts/<name>.{md,py} bytes snapshot through Gates 1–4 and promote exclusively on PASS."""
     par_url = ""
-    safe_feat = feature_name if isinstance(feature_name, str) else str(feature_name)
+    safe_feat = feature_name if (isinstance(feature_name, str) and _is_valid_name(feature_name)) else "<invalid>"
 
     def _fail(failed_gate: str, reason: str, code: int) -> tuple[CheckFeatureResult, int]:
         return (
             CheckFeatureResult(
                 status="fail",
-                feature=safe_feat,
-                failed_gate=failed_gate,
+                feature=redact(safe_feat, par_url),
+                failed_gate=redact(failed_gate, par_url),
                 reason=redact(reason, par_url),
             ),
             code,
@@ -1262,7 +1893,7 @@ def check_feature(
 
     try:
         if not _is_valid_name(feature_name):
-            return _fail("gate_2", f"invalid feature name: {feature_name!r}", 2)
+            return _fail("gate_2", "invalid feature name", 2)
 
         actual_repo = REPO_ROOT if repo_root is None else Path(repo_root)
         actual_ws = (actual_repo / "strategy_search") if workspace_root is None else Path(workspace_root)
@@ -1280,8 +1911,13 @@ def check_feature(
         if dst_md.exists() or dst_py.exists():
             return _fail("gate_2", f"feature '{feature_name}' already exists in custom_features", 2)
 
-        md_text = md_path.read_text(encoding="utf-8")
-        py_source = py_path.read_text(encoding="utf-8")
+        md_bytes = md_path.read_bytes()
+        py_bytes = py_path.read_bytes()
+        try:
+            md_text = md_bytes.decode("utf-8")
+            py_source = py_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise GateValidationError("feature files must be valid UTF-8", failed_gate="gate_2") from None
 
         g1 = check_gate1(py_source)
         if not g1.ok:
@@ -1305,32 +1941,67 @@ def check_feature(
         )
         if not g2.ok or g2.meta is None:
             reason_msg = g2.reason or "Gate 2 failed"
-            code = 2 if "collides with custom feature" in reason_msg else 1
+            code = 2 if g2.is_custom_conflict else 1
             return _fail(g2.failed_gate or "gate_2", reason_msg, code)
 
         active_cfg = load_config(config_path) if cfg is None else cfg
         par_url = active_cfg.oci.par_url
 
-        train_db = _validate_dataset_for_check(active_cfg.paths.wide_parquet_dir, active_cfg.paths.duckdb_dir)
+        wide_dir = active_cfg.paths.wide_parquet_dir
+        train_db = _validate_dataset_for_check(wide_dir, active_cfg.paths.duckdb_dir)
+        duckdb_tmp = os.path.abspath(str(wide_dir / "duckdb_tmp"))
         samples = _sample_train_symbols(
             train_db,
             timeframe=str(g2.meta["timeframe"]),
             depends_on=[str(d) for d in g2.meta["depends_on"]],
             warmup_bars=int(g2.meta["warmup_bars"]),
+            temp_directory=duckdb_tmp,
         )
 
-        g34 = _run_gate3_gate4_sandbox(py_path, g2.meta, samples, timeout_s=timeout_s)
+        g34 = _run_gate3_gate4_sandbox(py_bytes, g2.meta, samples, timeout_s=timeout_s)
         if not g34.ok:
             fg = g34.failed_gate or "gate_3"
             exit_c = 2 if fg == "insufficient_sample" else 1
             return _fail(fg, g34.reason or "Gate 3/4 failed", exit_c)
 
-        custom_dir.mkdir(parents=True, exist_ok=True)
-        _move_without_overwrite(md_path, py_path, dst_md, dst_py)
+        promote_lock = wide_dir / "custom_promote.lock"
+        try:
+            with file_lock(promote_lock, non_blocking=False, timeout_s=30.0):
+                _reject_symlink_or_junction(dst_md, dst_md.name)
+                _reject_symlink_or_junction(dst_py, dst_py.name)
+                if dst_md.exists() or dst_py.exists():
+                    return _fail("gate_2", f"feature '{feature_name}' already exists in custom_features", 2)
+
+                latest_specs = validate_custom_features_dir(custom_dir, existing_talib_cols=talib_cols)
+                latest_cols: set[str] = set()
+                for spec in latest_specs:
+                    for out in spec.outputs:
+                        latest_cols.add(out)
+                        if spec.timeframe == "1h":
+                            latest_cols.add(f"{out}_1h")
+                g2_re = check_gate2(
+                    md_text,
+                    py_source,
+                    feature_name=feature_name,
+                    existing_talib_cols=talib_cols,
+                    existing_custom_cols=frozenset(latest_cols),
+                )
+                if not g2_re.ok:
+                    code = 2 if g2_re.is_custom_conflict else 1
+                    return _fail(g2_re.failed_gate or "gate_2", g2_re.reason or "Gate 2 failed", code)
+
+                custom_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    _write_exclusive_pair(md_path, py_path, dst_md, dst_py, md_bytes, py_bytes)
+                except FileExistsError:
+                    return _fail("gate_2", f"feature '{feature_name}' already exists in custom_features", 2)
+        except TimeoutError:
+            return _fail("internal_error", "timed out acquiring custom_promote.lock", 2)
+
         return CheckFeatureResult(status="pass", feature=feature_name, failed_gate=None, reason="ok"), 0
     except ConfigError as exc:
         return _fail("internal_error", str(exc), 2)
     except GateValidationError as exc:
         return _fail(exc.failed_gate, str(exc), 2)
-    except (OSError, UnicodeDecodeError) as exc:
-        return _fail("internal_error", f"IO error: {exc}", 2)
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return _fail("internal_error", f"IO error: {type(exc).__name__}", 2)

@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -17,7 +17,12 @@ _MERGE_TAG = "tag:yaml.org,2002:merge"
 _BOOL_TAG = "tag:yaml.org,2002:bool"
 _NULL_TAG = "tag:yaml.org,2002:null"
 _RESERVED_YAML_WORDS = frozenset({"on", "off", "yes", "no", "true", "false", "null"})
-_OBJECTSTORAGE_URL_RE = re.compile(r"https?://[^\s\"'<>)\]]*objectstorage\.[^\s\"'<>)\]]+")
+_OBJECTSTORAGE_URL_RE = re.compile(
+    r"https?://[^\s\"'<>)\]]*objectstorage\.[^\s\"'<>)\]]+",
+    re.IGNORECASE,
+)
+_PAR_PATH_RE = re.compile(r"/p/[^\s\"'<>)\]]+", re.IGNORECASE)
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:$")
 
 _TOP_KEYS = frozenset({"oci", "paths"})
 _OCI_KEYS = frozenset({"par_url", "backup_prefix"})
@@ -30,7 +35,7 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class OciConfig:
-    par_url: str
+    par_url: str = field(repr=False)
     backup_prefix: str
 
 
@@ -81,10 +86,14 @@ class _StrictConfigLoader(yaml.SafeLoader):  # type: ignore[misc]  # PyYAML has 
 
 
 def redact(text: str, par_url: str) -> str:
-    """Replace literal par_url and any objectstorage URL with <REDACTED_PAR_URL>."""
+    """Replace literal par_url, any objectstorage URL, and split PAR paths with <REDACTED_PAR_URL>."""
+    has_objectstorage = "objectstorage" in text.lower()
     if par_url:
-        text = text.replace(par_url, "<REDACTED_PAR_URL>")
-    return _OBJECTSTORAGE_URL_RE.sub("<REDACTED_PAR_URL>", text)
+        text = re.sub(re.escape(par_url), "<REDACTED_PAR_URL>", text, flags=re.IGNORECASE)
+    text = _OBJECTSTORAGE_URL_RE.sub("<REDACTED_PAR_URL>", text)
+    if has_objectstorage or "objectstorage" in text.lower():
+        text = _PAR_PATH_RE.sub("<REDACTED_PAR_URL>", text)
+    return text
 
 
 def file_digest(path: Path) -> str:
@@ -120,11 +129,37 @@ def _require_non_empty_str(value: object, field: str) -> str:
 
 def _require_abs_path(value: object, field: str) -> Path:
     raw = _require_non_empty_str(value, field)
+    if raw.startswith(("\\\\", "//")):
+        raise ConfigError(f"{field} must not be a UNC path; use an absolute drive-letter path")
+    win_path = PureWindowsPath(raw)
+    if not _WINDOWS_DRIVE_RE.fullmatch(win_path.drive) or not win_path.is_absolute():
+        raise ConfigError(f"{field} must be an absolute path with drive letter")
     p = Path(raw)
     if not p.is_absolute():
         raise ConfigError(f"{field} must be an absolute path with drive letter")
     _reject_symlink_or_junction(p, field)
     return p
+
+
+def _validate_paths_disjoint(paths: PathsConfig) -> None:
+    items = (
+        ("paths.raw_parquet_dir", paths.raw_parquet_dir),
+        ("paths.wide_parquet_dir", paths.wide_parquet_dir),
+        ("paths.duckdb_dir", paths.duckdb_dir),
+        ("paths.blind_reports_dir", paths.blind_reports_dir),
+    )
+    try:
+        resolved = [(name, p.resolve()) for name, p in items]
+        repo_resolved = REPO_ROOT.resolve()
+    except OSError:
+        raise ConfigError("failed to resolve configured directory paths") from None
+
+    for i, (name_a, path_a) in enumerate(resolved):
+        if path_a == repo_resolved or path_a.is_relative_to(repo_resolved) or repo_resolved.is_relative_to(path_a):
+            raise ConfigError(f"{name_a} must not overlap or contain repository root")
+        for name_b, path_b in resolved[i + 1 :]:
+            if path_a == path_b or path_a.is_relative_to(path_b) or path_b.is_relative_to(path_a):
+                raise ConfigError(f"{name_a} and {name_b} must not overlap or contain each other")
 
 
 def load_config(path: Path | str | None = None) -> Config:
@@ -133,18 +168,18 @@ def load_config(path: Path | str | None = None) -> Config:
         env_path = os.environ.get("QUANT_CONFIG")
         if not env_path or not env_path.strip():
             raise ConfigError("QUANT_CONFIG environment variable is not set")
-        cfg_path = Path(env_path)
+        raw_cfg = env_path
     else:
-        cfg_path = Path(path)
+        raw_cfg = str(path)
 
-    if not cfg_path.is_absolute():
-        raise ConfigError("config path must be an absolute path with drive letter")
-    _reject_symlink_or_junction(cfg_path, "config path")
+    cfg_path = _require_abs_path(raw_cfg, "config path")
     if not cfg_path.is_file():
         raise ConfigError("config file does not exist")
 
     try:
         raw_text = cfg_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError("config file must be valid UTF-8") from None
     except OSError:
         raise ConfigError("failed to read config file") from None
 
@@ -152,7 +187,7 @@ def load_config(path: Path | str | None = None) -> Config:
         data = yaml.load(raw_text, Loader=_StrictConfigLoader)
     except ConfigError:
         raise
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError):
         raise ConfigError("invalid YAML in config") from None
 
     if not isinstance(data, dict):
@@ -179,4 +214,5 @@ def load_config(path: Path | str | None = None) -> Config:
         duckdb_dir=_require_abs_path(paths_raw["duckdb_dir"], "paths.duckdb_dir"),
         blind_reports_dir=_require_abs_path(paths_raw["blind_reports_dir"], "paths.blind_reports_dir"),
     )
+    _validate_paths_disjoint(paths)
     return Config(oci=oci, paths=paths)

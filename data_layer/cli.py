@@ -47,24 +47,51 @@ def _build_parser() -> _RedactingArgumentParser:
     return parser
 
 
+def _emit_json(payload: dict[str, object]) -> None:
+    sys.stdout.write(json.dumps(payload, allow_nan=False, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.command == "build-base":
-        result, exit_code = run_build_base()
-        sys.stdout.write(json.dumps(result.to_dict(), allow_nan=False, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-        return exit_code
-    if args.command == "build-custom":
-        result, exit_code = run_build_custom()
-        sys.stdout.write(json.dumps(result.to_dict(), allow_nan=False, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-        return exit_code
-    if args.command == "check-feature":
-        cf_result, exit_code = check_feature(args.feature_name)
-        sys.stdout.write(json.dumps(cf_result.to_dict(), allow_nan=False, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
-        return exit_code
+    try:
+        if args.command == "build-base":
+            result, exit_code = run_build_base()
+            _emit_json(result.to_dict())
+            return exit_code
+        if args.command == "build-custom":
+            result, exit_code = run_build_custom()
+            _emit_json(result.to_dict())
+            return exit_code
+        if args.command == "check-feature":
+            cf_result, exit_code = check_feature(args.feature_name)
+            _emit_json(cf_result.to_dict())
+            return exit_code
+    except (MemoryError, RecursionError, UnicodeDecodeError) as exc:
+        reason = redact(f"runtime error: {type(exc).__name__}", "")
+        if args.command == "check-feature":
+            _emit_json(
+                {
+                    "status": "fail",
+                    "feature": "<invalid>",
+                    "failed_gate": "internal_error",
+                    "reason": reason,
+                }
+            )
+            return 2
+        _emit_json(
+            {
+                "status": "error",
+                "base_build_id": None,
+                "build_id": None,
+                "catalog_path": None,
+                "stage": None,
+                "warnings": [],
+                "reason": reason,
+            }
+        )
+        return 2
     parser.error(f"unknown command: {args.command}")
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import math
 import msvcrt
 import os
 import time
@@ -14,6 +16,7 @@ import duckdb
 DEFAULT_MEMORY_LIMIT = "24GB"
 DEFAULT_THREADS = 4
 _LOCK_POLL_INTERVAL_S = 0.02
+_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EDEADLK})
 
 
 def _reject_nul(value: str, label: str) -> str:
@@ -71,7 +74,9 @@ def open_duckdb(
         con.execute(f"SET memory_limit = {_quote_literal(memory_limit)}")
         con.execute(f"SET threads = {threads}")
         if temp_directory is not None:
-            tmp_dir = Path(temp_directory).resolve()
+            raw_tmp_dir = Path(temp_directory)
+            _reject_symlink_or_junction(raw_tmp_dir, "temp_directory")
+            tmp_dir = raw_tmp_dir.resolve()
             tmp_dir.mkdir(parents=True, exist_ok=True)
             con.execute(f"SET temp_directory = {_quote_literal(tmp_dir.as_posix())}")
         yield con
@@ -91,10 +96,15 @@ def file_lock(
     _reject_symlink_or_junction(path, "lock path")
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    if timeout_s < 0:
-        raise ValueError(f"timeout_s must be non-negative, got {timeout_s!r}")
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s < 0
+    ):
+        raise ValueError(f"timeout_s must be a finite non-negative number, got {timeout_s!r}")
 
-    deadline = time.monotonic() + timeout_s
+    deadline = time.monotonic() + float(timeout_s)
     fh = path.open("a+b")
     locked = False
     try:
@@ -104,7 +114,9 @@ def file_lock(
                 msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                 locked = True
                 break
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                    raise
                 if non_blocking:
                     raise TimeoutError(f"could not acquire lock on {path.name} (non-blocking)") from None
                 if time.monotonic() >= deadline:
@@ -112,7 +124,9 @@ def file_lock(
                 time.sleep(_LOCK_POLL_INTERVAL_S)
         yield
     finally:
-        if locked:
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        fh.close()
+        try:
+            if locked:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            fh.close()
