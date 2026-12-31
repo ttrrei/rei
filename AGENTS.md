@@ -1,16 +1,16 @@
 # AGENTS.md — 编码执行守则（仅约束 Coding Agent，不用于策略搜索）
 
-> **版本**：`v4.0.0`（2026-12-30，纯 Windows 10/11 + 两层 Parquet + 多孤岛 `directions/`）｜**适用对象**：按 `docs/BUILD_PLAN.md` 施工的 Coding Agent  
+> **版本**：`v4.1.0`（2027-01-01，纯 Windows 10/11 + 两层 Parquet + 多孤岛 `directions/`）｜**适用对象**：按 `docs/BUILD_PLAN.md` 施工的 Coding Agent  
 > 遇到任何细节，一律回查唯一事实源；严禁凭记忆猜测。
 
 ## 1. 唯一规范、优先级与章节路由
 
-1. **`docs/DECISIONS.md` (`v4.0.0`) 与 `docs/INTERFACES.md` (`v4.0.0`)** — **冻结契约，jointly 最高效力，Coding Agent 严禁自行修改**。彼此冲突即 `SPEC-GAP`，停手报人工。
-2. **`docs/BUILD_PLAN.md` (`v4.0.0`)** — Stage 施工顺序、验收判据与实物核验。
-3. **`docs/LAYER_ACCEPTANCE.md` (`v4.0.0`)** — 封板判据、缺陷分级与审计纪律。
-4. **本文档 `AGENTS.md` (`v4.0.0`)** — 执行纪律与升级协议。
+1. **`docs/DECISIONS.md` (`v4.1.0`) 与 `docs/INTERFACES.md` (`v4.1.0`)** — **冻结契约，jointly 最高效力，Coding Agent 严禁自行修改**。彼此冲突即 `SPEC-GAP`，停手报人工。
+2. **`docs/BUILD_PLAN.md` (`v4.1.0`)** — Stage 施工顺序、验收判据与实物核验。
+3. **`docs/LAYER_ACCEPTANCE.md` (`v4.1.0`)** — 封板判据、缺陷分级与审计纪律。
+4. **本文档 `AGENTS.md` (`v4.1.0`)** — 执行纪律与升级协议。
 
-- **版本核对**：开工前确认四份 `docs/*.md` 与本文头部均为 `v4.0.0`；发现真冲突或 `SPEC-GAP` 立即停手。
+- **版本核对**：开工前确认四份 `docs/*.md` 与本文头部均为 `v4.1.0`；发现真冲突或 `SPEC-GAP` 立即停手。
 - **条款引用格式**：`INTERFACES` 用 `§章.节`；`DECISIONS` 用 `§章.节`（Negative List 为 `§五.1–35`）；`LAYER_ACCEPTANCE` 用 `§章` + 判据号（如 `L2-9`）。
 
 | Stage | 必读章节 | 关键产出 / 硬前置 |
@@ -20,7 +20,7 @@
 | Stage 1 | `I §二.1/§二.2`、`D §二.1` | `duckdb_util`（含 `msvcrt` `file_lock`）/ `validate_raw` / `aggregate` + `make_raw_1m()` |
 | Stage 2a | `I §二.3` | `talib_registry.py`（33 项排除已冻结，直接搬迁校验） |
 | Stage 2b | `I §二.1/§二.2/§三/§四.2`、`D §二.2/§二.5` | Gate 1/2 + `features`（`default`/`custom` 拆分）+ `build`（`build-base`/`build-custom` + 3 ID）+ `cli` |
-| Stage 2c | `I §四`、`D §二.6` | Gate 3/4（纯 Windows `timeout=30`，无 `resource`）+ `check-feature` → **L1-a → `layer1-v1.0` → L1-b（`G0`）** |
+| Stage 2c | `I §四`、`D §二.6` | Gate 3/4（纯 Windows `python -I -B -X utf8`）+ `check-feature` → **L1-a → `layer1-v1.1` → L1-b（`G0`）** |
 | Stage 3a | `I §五.1`、`D §三.1` | `yaml_rules` / `signals` |
 | Stage 3b | `I §五.3/§五.4`、`D §三.2/§三.3` | `matcher` / `metrics` |
 | Stage 3c | `I §二.1/§五.2/§五.5/§六`、`D §三.3` | `config` / `duckdb_util` / `runner`（`--direction --run --strategy`，三 ID 严校）→ **L2 → `layer2-v1.0`** |
@@ -53,7 +53,7 @@
   - 单次 commit 不混改两层；`data_layer/` 任何字节变动均会改变 `BASE_BUILD_ID` 与 `BUILD_ID` 并使 `G0` 作废；新增自定义特征跑 `build-custom` 属正常数据世代更新（`BASE_BUILD_ID` 不变）。
   - 封板后每次 commit 前必跑且结果为空：
     ```powershell
-    git diff --name-only layer1-v1.0..HEAD -- data_layer/ tests/test_data_layer.py
+    git diff --name-only layer1-v1.1..HEAD -- data_layer/ tests/test_data_layer.py
     git diff --name-only layer2-v1.0..HEAD -- backtest_engine/ tests/test_backtest_engine.py
     ```
   - 打/改/删 tag 一律由**人工**执行，Agent 永不操作 tag。

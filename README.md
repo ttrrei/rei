@@ -1,10 +1,10 @@
 # Quant Platform — Windows 操作手册与命令行闭环速查
 
-> **版本**：`v4.0.0`（2026-12-30）｜**对齐规范**：`docs/DECISIONS.md` / `docs/INTERFACES.md` / `docs/BUILD_PLAN.md` / `docs/LAYER_ACCEPTANCE.md` / `AGENTS.md`（全员 `v4.0.0`）
+> **版本**：`v4.1.0`（2027-01-01）｜**对齐规范**：`docs/DECISIONS.md` / `docs/INTERFACES.md` / `docs/BUILD_PLAN.md` / `docs/LAYER_ACCEPTANCE.md` / `AGENTS.md`（全员 `v4.1.0`）
 >
 > **运行原则**：仅支持 **Windows 10/11（已开开发者模式）、Python `>=3.12,<3.13`**；终端默认 **PowerShell**；严禁 `pip install -e .`，统一 `Set-Location <repo>; python -m ...`；严禁持久设置 `$env:QUANT_CONFIG`（CLI 一律单命令 `try/finally` 传参，跑测试先移除 `QUANT_CONFIG`）。
 
-> **核心升级（v4.0.0）**：① 纯 Windows 原生实现（`msvcrt.locking` + 无 `RLIMIT_AS`/`resource`）；② **`default_*.parquet` + `custom_*.parquet` 两层分离**，日常增删特征只跑秒级/分钟级 `build-custom`（175G D 盘预算稳态 ~99–108 GiB）；③ **`strategy_search/directions/<direction>/<run_id>/` 多孤岛目录**，各方向与各轮/各 AI 彻底独立。
+> **核心升级（v4.1.0）**：① 对齐已封板的 `layer1-v1.1` 数据底座（`EMPTY_EXCLUDE_SUPPORTED=True`、顶层白名单 AST 门禁、单份快照+独占晋升、受控最小环境子进程、`BASE_BUILD_ID` 含每个 raw 文件流式 SHA-256、`build-base` 保留 `BASE_BUILD_ID` 防死锁、原子发布）；② 冻结 Layer 2 契约空白 `C02`/`C03`/`C06`（统计公式、撮合优先级、Runner 崩溃恢复）。
 
 ---
 
@@ -100,17 +100,18 @@ flowchart TB
 
 ## 二、全部 CLI 入口一览
 
-| 模块 | 命令（在仓库根目录 PowerShell 执行） | 作用 | 调用方 | 硬约束 |
-| :--- | :--- | :--- | :--- | :--- |
-| 数据底座 | `data_layer.cli check-feature <name>` | 全局 `_drafts/<name>.{md,py}` 跑 4 门禁，PASS 移入 `custom_features/` | AI / 人工 | 4 键 JSON；同名/保留名/junction 拒绝 |
-| 数据底座 | `data_layer.cli build-base` | 校验 raw、删旧直写 `default_5m/1h.parquet`、衔接 `custom`、重建 `train.duckdb`、写 3 ID | **人工** | `msvcrt` 锁；禁与回测并行；适配 175G 盘 |
-| 数据底座 | `data_layer.cli build-custom` | **快路径**：跳过 raw/TA-Lib，仅投影读 `default_*` 重建 `custom_*` 与 `catalog.yaml` | **人工** | `.tmp` + `os.replace`；不动 `default_*` 与 `blind.duckdb` |
-| 回测引擎 | `backtest_engine.runner run-train --direction <dir> --run <run> --strategy <file.yaml> --iter <n> --hypothesis "<text>"` | 孤岛训练回测，写 `reports/iter_0001.yaml` 并追加孤岛 `trials.jsonl` | AI / 人工 | 拒 `--track-id`/`--dump-trades`/`--out-report` |
-| 回测引擎 | `backtest_engine.runner run-blind --direction <dir> --run <run> --strategy <file.yaml> --out-report <path> [--dump-trades <path>]` | 终极盲测，可选导出 CSV | **仅人工** | 锁死 `blind_reports_dir`；永不写 `trials.jsonl` |
-| 搜索辅助 | `strategy_search.pack_web --direction <dir> --run <run> [--last <n>] [--out <file>]` | 打包全局 `prompt.md` + `catalog.yaml` + 指定孤岛上下文 | 人工 | 零 `QUANT_CONFIG`/`config.yml` |
-| 搜索辅助 | `strategy_search.unpack_web --direction <dir> --run <run> --input <file>` | 策略落本孤岛 `strategies/`，特征草稿落全局 `_drafts/` | 人工 | 拒穿越/盘符/保留名/symlink/junction；绝不执行 `.py` |
-| 搜索辅助 | `strategy_search.run_gemini --direction <dir> --run <run> --iter <n> [--model <name>]` | 单次调 Gemini API 落盘 | 人工 | 仅从 `$env:GEMINI_API_KEY` 读 key |
-| 运维备份 | `scripts/oci_backup.py backup` / `list` / `restore --to <dir> [--archive <name>] [--force]` | 备份/查看/恢复 **4 项核心资产** | 人工 | 跳 `*.lock`；禁碰 Parquet/DuckDB；脱敏 |
+| 模块 | 状态 | 命令（在仓库根目录 PowerShell 执行） | 作用 | 调用方 | 硬约束 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 数据底座 | **已实现**（`layer1-v1.1`） | `data_layer.cli check-feature <name>` | 全局 `_drafts/<name>.{md,py}` 跑 4 门禁，PASS 独占晋升 `custom_features/` | AI / 人工 | 4 键 JSON（`ensure_ascii=True`）；`custom_promote.lock` |
+| 数据底座 | **已实现**（`layer1-v1.1`） | `data_layer.cli build-base` | 校验 raw、删旧直写 `default_5m/1h.parquet`、衔接 `custom`、原子建库、写 3 ID | **人工** | `msvcrt` 锁；禁与回测并行；保留 `BASE_BUILD_ID` |
+| 数据底座 | **已实现**（`layer1-v1.1`） | `data_layer.cli build-custom` | **快路径**：零重算默认 TA-Lib 注册表（允许已批准自定义特征显式调用 TA-Lib），重建 `custom_*` | **人工** | `.tmp` + `os.replace`；不动 `default_*` 与 `blind.duckdb` |
+| 回测引擎 | 规划中（Layer 2） | `backtest_engine.runner run-train --direction <dir> --run <run> --strategy <file.yaml> --iter <n> --hypothesis "<text>"` | 孤岛训练回测，写 `reports/iter_0001.yaml` 并追加孤岛 `trials.jsonl` | AI / 人工 | 拒 `--track-id`/`--dump-trades`/`--out-report` |
+| 回测引擎 | 规划中（Layer 2） | `backtest_engine.runner run-blind --direction <dir> --run <run> --strategy <file.yaml> --out-report <path> [--dump-trades <path>]` | 终极盲测，可选导出 CSV | **仅人工** | 锁死 `blind_reports_dir`；永不写 `trials.jsonl` |
+| 搜索辅助 | 规划中（Layer 3） | `strategy_search.pack_web --direction <dir> --run <run> [--last <n>] [--out <file>]` | 打包全局 `prompt.md` + `catalog.yaml` + 指定孤岛上下文 | 人工 | 零 `QUANT_CONFIG`/`config.yml` |
+| 搜索辅助 | 规划中（Layer 3） | `strategy_search.unpack_web --direction <dir> --run <run> --input <file>` | 策略落本孤岛 `strategies/`，特征草稿落全局 `_drafts/` | 人工 | 拒穿越/盘符/保留名/symlink/junction；绝不执行 `.py` |
+| 搜索辅助 | 规划中（Layer 3） | `strategy_search.run_gemini --direction <dir> --run <run> --iter <n> [--model <name>]` | 单次调 Gemini API 落盘 | 人工 | 仅从 `$env:GEMINI_API_KEY` 读 key |
+| 运维转换 | **已实现**（仓库外脚本） | `scripts/convert_*`、`scripts/oanda_backfill_m1.py` | 上游原始数据转换为 `raw_parquet/`（允许使用 `pyarrow`） | 人工 | 独立运维脚本，不入 `oci_backup.py` |
+| 运维备份 | 规划中（Stage 4.5） | `scripts/oci_backup.py backup` / `list` / `restore --to <dir> [--archive <name>] [--force]` | 备份/查看/恢复 **4 项核心资产** | 人工 | 跳 `*.lock`、`__pycache__/`；禁碰 Parquet/DuckDB；脱敏 |
 
 > 注：表中 `data_layer.cli` / `backtest_engine.runner` / `scripts/oci_backup.py` 均须通过下节的 PowerShell `try/finally` 单命令临时传入 `$env:QUANT_CONFIG`。
 
@@ -303,12 +304,12 @@ pytest -v -rsxX --junitxml="$env:TEMP\pytest.xml"
 pytest --collect-only -q | Select-Object -Last 1
 Select-String -Path tests\*.py, pyproject.toml -Pattern "skip|xfail|importorskip|addopts|deselect"
 
-# 静态检查
+# 静态检查（strategy_search/ 有 .py 前运行 mypy data_layer backtest_engine）
 ruff check .
-mypy data_layer backtest_engine strategy_search
+mypy data_layer backtest_engine
 
 # 封板防越界检查（应输出为空）
-git diff --name-only layer1-v1.0..HEAD -- data_layer/ tests/test_data_layer.py
+git diff --name-only layer1-v1.1..HEAD -- data_layer/ tests/test_data_layer.py
 git diff --name-only layer2-v1.0..HEAD -- backtest_engine/ tests/test_backtest_engine.py
 ```
 

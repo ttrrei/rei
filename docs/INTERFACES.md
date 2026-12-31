@@ -1,8 +1,8 @@
 # 三层接口与交互契约规范（`INTERFACES.md`）
 
-> **版本**：`v4.0.0`（2026-12-30，纯 Windows + `default`/`custom` 四文件 Parquet 拆分 + `directions/<direction>/<run_id>/` 多孤岛目录）
+> **版本**：`v4.1.0`（2027-01-01，对齐封板 `layer1-v1.1` 实现细节 + 冻结 Layer 2 契约空白 `C02`/`C03`/`C06`）
 >
-> **配套文档**：`docs/DECISIONS.md` (`v4.0.0`)｜单 Repo 三子目录（`data_layer/`、`backtest_engine/`、`strategy_search/`）｜目标环境：**Windows 10/11（开发者模式已开启）、Python `>=3.12,<3.13`**。
+> **配套文档**：`docs/DECISIONS.md` (`v4.1.0`)｜单 Repo 三子目录（`data_layer/`、`backtest_engine/`、`strategy_search/`）｜目标环境：**Windows 10/11（开发者模式已开启）、Python `>=3.12,<3.13`**。
 
 ## 一、仓库结构与跨层交互总览
 
@@ -12,7 +12,7 @@
   - `data_layer/`：原始 `1m` 校验、`5m`/`1h` 聚合、TA-Lib 计算、4 门禁、`build-base`/`build-custom`、DuckDB 视图生成与 `catalog.yaml` 导出；日期常量模块（`DATA_START`、`TRAIN_START`、`BLIND_START`、`PERIODS`）仅存于此。
   - `backtest_engine/`：YAML 规则校验、向量化信号、纯 NumPy `asi8` 撮合、`report.yaml` 统计与固定 Runner。
   - `strategy_search/`：固定工作区，仅 `.py` 脚本与 `prompt.md`/`README.md` 入 Git。
-  - `scripts/`：`oci_backup.py`（独立运维备份）、`canary/`（Git 内 1 条灾备验收 canary 策略与参考 JSON）、可选 `profile_check.py`。
+  - `scripts/`：`oci_backup.py`（独立运维备份）、`canary/`（Git 内 1 条灾备验收 canary 策略与参考 JSON）、可选 `profile_check.py`；另注 `scripts/convert_csv_zip_to_raw_parquet.py` 为仓库外独立运维脚本（允许使用 `pyarrow`）。
   - `docs/`、`tests/`（`conftest.py`、`test_boundaries.py` 与三层单测）。
 - **核心 4 项资产 `.gitignore` 规则（全部走 OCI，严禁入 Git，严禁目录级反包含如 `!strategy_search/directions/**`）**：
   - `strategy_search/_drafts/`（全局共享自定义特征草稿）
@@ -57,9 +57,9 @@
   - `default_5m.parquet`（2 键 + 13 基础 + 1,027 TA-Lib 5m + 1,027 TA-Lib `_1h` = **2,069** 列）
   - `default_1h.parquet`（2 键 + 13 基础 + 1,027 TA-Lib 1h = **1,042** 列）
   - `custom_5m.parquet`（`symbol, ts` + 全部 `custom_5m` 列 + 已 `ASOF` 对齐并带 `_1h` 后缀的全部 `custom_1h` 列）
-  - `custom_1h.parquet`（`symbol, ts` + 全部 `custom_1h` 裸名列）
+  - `custom_1h.parquet`（`symbol, ts` + 全部 `custom_1h` 裸名列；仅 `5m` 自定义特征时允许为 **0 行**）
 - **3 个 12 位小写 hex ID 文件（无尾随 `\r`/`\n`，全放 `wide_parquet_dir`）**：
-  - `BASE_BUILD_ID`：`SHA-256(raw_fp ‖ git_tree ‖ talib_ver ‖ req_lock_sha)[:12]`
+  - `BASE_BUILD_ID`：`SHA-256(raw_fingerprint_sha256（含每个 raw 文件流式 SHA-256） ‖ git_tree ‖ talib_ver ‖ req_lock_sha)[:12]`
   - `CUSTOM_BASE_BUILD_ID`：当前 `custom_*.parquet` 生成时所依赖的 `BASE_BUILD_ID`
   - `BUILD_ID`：`SHA-256(BASE_BUILD_ID ‖ custom_sha)[:12]`
 - **DuckDB 视图 SQL（路径均 `.as_posix()` 并 `_quote_literal`）**：
@@ -87,21 +87,21 @@ FROM read_text('<wide_dir>/BUILD_ID') AS t
 WHERE (SELECT count(*) FROM glob('<wide_dir>/BUILD_ID')) > 0
   AND trim(t.content) <> '';
 ```
-  - **0 自定义特征空 `EXCLUDE` 兜底规则**：精简 Stage -1 实测 DuckDB 2.0.1 当 `custom_5m.parquet` 仅含 `(symbol, ts)` 2 列（0 行）时 `c.* EXCLUDE (symbol, ts)` 是否报错。若**支持**，视图恒为上述固定两表 `LEFT JOIN`；若**报错**，则仅在 `0` 自定义特征时视图暂为 `SELECT d.* FROM read_parquet('<wide_dir>/default_5m.parquet') d WHERE <date_clause>`，`0 -> >=1` 首次切换时更新一次视图，之后所有新增/撤回自定义特征均保持分支 A（`blind.duckdb` 不删不写打开）。
+  - **0 自定义特征定论（`EMPTY_EXCLUDE_SUPPORTED=True`）**：DuckDB 2.0.1 原生支持 `custom_*.parquet` 仅含 `(symbol, ts)` 2 列（0 行）时的 `c.* EXCLUDE (symbol, ts)` 统一两表 `LEFT JOIN` 视图，无须兜底分支。`train.duckdb`/`blind.duckdb`/`catalog.yaml`/`base_meta.json` 均经同目录 `.tmp` + `os.replace` 原子发布（支持半残 `blind.duckdb` 修复）。
   - **无条件三文件 + 视图校验**：`run-train` / `run-blind` 打开库前先断言 `db_path.exists()`；Python 读 `BUILD_ID`、`BASE_BUILD_ID`、`CUSTOM_BASE_BUILD_ID` **均不做 `.strip()`**，直接 `re.fullmatch(r"[0-9a-f]{12}", raw)`，并断言 **`build_meta.build_id == BUILD_ID` 且 `CUSTOM_BASE_BUILD_ID == BASE_BUILD_ID`**，任一失败即报 `error_kind: dataset_unavailable`。
   - **并发禁止**：Windows 下打开文件不可被替换/删除；`build-base` / `build-custom` **严禁与 `run-train` / `run-blind` 并行**。
 
 ### 2. `1m` 校验、聚合、两层对齐与 Parquet 落盘契约
-- **原始 `1m` 逐文件校验**：禁 `union_by_name=true`；`ts` 剥离 UTC tz 转 naive `TIMESTAMP[us]`（拒非 UTC、非时间类型、含亚微秒余数 `ns`）；文件内按 `file_row_number` 每 `symbol` 严格递增；跨文件按各文件 `min_ts` 排定查重叠与 `(symbol, ts)` 全局唯一；`symbol` 满足 `[A-Za-z0-9_.-]{1,64}`；质检 SQL `NOT (valid_expr)`（全正数有限、`ask_open >= bid_open`、`ask_close >= bid_close`、三侧各自同侧 OHLC）；`volume` `NaN` 规范化为 SQL `NULL`，非空须 `>= 0` 且有限。
-- **`volume` 诊断告警（非阻断）**：`volume IS NULL` 或 `volume == 0` 且 4 条件任一价格变动时，向 stdout JSON `warnings` 追加 `{"symbol": "...", "code": "volume_null_or_zero_with_move", "count": <int>}`（零价格/时间戳）。
+- **原始 `1m` 逐文件校验**：禁 `union_by_name=true`；`ts` 剥离 UTC tz 转 naive `TIMESTAMP[us]`（拒非 UTC、非时间类型、含亚微秒余数 `ns`）；文件内按 `file_row_number` 每 `symbol` 严格递增；跨文件按各文件 `min_ts` 排定查重叠与 `(symbol, ts)` 全局唯一；`symbol` 满足 `[A-Za-z0-9_.-]{1,64}`；质检 SQL `NOT (valid_expr)`（规避 DuckDB 2.0.1 `isnan` 折叠，统一写 `NOT isfinite(...) AND NOT isinf(...)`；全正数有限、`ask_open >= bid_open`、`ask_close >= bid_close`、三侧各自同侧 OHLC）；报错统一标识 `raw_file[{idx}]`（不回显含月份文件名）；`volume` `NaN` 规范化为 SQL `NULL`，非空须 `>= 0` 且有限。
+- **非阻断诊断告警（stdout JSON `warnings`）**：`volume IS NULL` 或 `volume == 0` 且 4 条件任一价格变动时追加 `{"symbol": "...", "code": "volume_null_or_zero_with_move", "count": <int>}`（零价格/时间戳）；另有 `custom_all_null` 与 `DATA_START` 非阻断 warning。
 - **聚合规则（逐标的、禁 `ARRAY_AGG`）**：UTC floor 分桶；桶内 $\ge 1$ 根即成 bar；原始 `mid_*` 与 `bid_*`/`ask_*` 强制 `arg_min(col, ts)`/`arg_max(col, ts)`/`max`/`min`；先按 `(symbol, ts)` 升序再 `COALESCE(SUM(volume ORDER BY ts), 0.0)`；每标的裁末尾未满桶（`ts + 周期 <= max_symbol(1m_ts) + 1min`）。
 - **`ASOF LEFT JOIN`（内存执行、SQL 末尾强制 `ORDER BY m.ts`）**：
   - `build-base`：在内存中把 `default_1h` 的 1,027 个 TA-Lib 列按 `col AS col_1h` 对齐至 `default_5m`（`(m.ts + INTERVAL '5 minutes') >= (h.ts + INTERVAL '1 hour')`）。
   - `build-custom`：按投影从 `default_1h`/`default_5m` 仅读取 `(symbol, ts)` + `depends_on` 并集；算完 `custom_1h` 后直接在内存中按同一 `ASOF` 规则对齐到 `5m`（`col AS col_1h`），与 `custom_5m` 合并写入 `custom_5m.parquet.tmp`（保证键集合与 `default_5m` 1:1 严格一致且无重复 `(symbol, ts)`，杜绝 `LEFT JOIN` 扇出放大行数）。
-- **Parquet 落盘强规范**：逐列 `pa.array(arr, type=pa.float64(), mask=np.isnan(arr))`（严禁掩码 `inf`！）；时间列 `TIMESTAMP[us]` 无时区、无 pandas schema metadata；全 `float64`、`snappy`、`row_group_size` 32k–64k、`0 inf`；断言 `symbols(raw_1m) == symbols(default_5m) == symbols(default_1h)`；非空自定义特征时断言 `(symbol, ts)` 集合 `custom_5m == default_5m` 且 `custom_1h == default_1h` 且 `symbols` 一致。
+- **Parquet 落盘强规范**：逐列 `pa.array(arr, type=pa.float64(), mask=np.isnan(arr))`（严禁掩码 `inf`！）；时间列 `TIMESTAMP[us]` 无时区、无 pandas schema metadata；全 `float64`、`snappy`、`row_group_size` 32k–64k、`0 inf`；断言 `symbols(raw_1m) == symbols(default_5m) == symbols(default_1h)`；非空自定义特征时断言 `(symbol, ts)` 集合 `custom_5m == default_5m` 且 `custom_1h == default_1h` 且 `symbols` 一致（仅 `5m` 自定义特征时允许 `custom_1h.parquet` 为 0 行）。
 - **失败态统一口径**：
-  - `build-base`：预检全过前不动任何旧文件；进入写入阶段后先删 3 个 ID 文件与旧 `default_*`，直写新 `default_*`（适应 175G 盘空间，写入失败则 `BUILD_ID` 不存在，重跑即可）。
-  - `build-custom`：写 `.tmp` 并校验全过后才删 `BUILD_ID` → `os.replace` 替换 `custom_*` → 写 `CUSTOM_BASE_BUILD_ID` → 写 `catalog.yaml` → 写新 `BUILD_ID`（提交前失败删 `.tmp` 并完整保留旧产物；提交中失败保证 `BUILD_ID` 不存在）。
+  - `build-base`：预检全过前不动任何旧文件（含删旧前预检：与 `raw_files` 零交集、`disk_usage`、`>=1` 完整 `1h` bar）；进入写入阶段后先删 3 个 ID 文件与旧 `default_*`，直写新 `default_*` → `merge` 通过写入 `BASE_BUILD_ID`（原子 `base_meta.json`）。若后续 `custom`/视图/`catalog` 阶段失败，**仅删复合 `BUILD_ID`，保留 `BASE_BUILD_ID`**（解决撤回通道死锁）；失败清理严格在持锁作用域内且不掩盖原报错。
+  - `build-custom`：写 `.tmp` 并校验全过后才删 `BUILD_ID` → `os.replace` 替换 `custom_*` → 写 `CUSTOM_BASE_BUILD_ID` → 原子写 `catalog.yaml` → 写新 `BUILD_ID`（提交前失败删 `.tmp` 并完整保留旧产物；提交中失败保证 `BUILD_ID` 不存在）。
 - **基础 15 列**：`symbol`（`VARCHAR`）、`ts`（`TIMESTAMP[us]` UTC naive）+ 13 数值列（`bid_{open,high,low,close}`、`ask_{open,high,low,close}`、`mid_{open,high,low,close}`、`volume`）。
 - **回测单连接投影约束**：每轮只开 1 次只读 DuckDB 连接，按 `symbol` 执行 `SELECT <投影列> FROM <view> WHERE symbol = ? ORDER BY ts`（严禁 `SELECT *`）。
 
@@ -167,19 +167,19 @@ custom:
 ### 2. CLI 命令、JSON 返回与退出码
 
 1. **`python -m data_layer.cli check-feature <feature_name>`**（作用于全局 `strategy_search/_drafts/`）：
-   - Gate 1（`≤120 行` AST + `≤10 行` 文本预扫描，节点 ≤300）→ Gate 2（契约/命名/保留词/Windows 保留设备名/依赖/参数）→ Gate 3（纯 Windows `subprocess.run(timeout=30)` + 最小 env 白名单 + 单线程 BLAS，无 `RLIMIT_AS`；`train` 视图双标的采样 ≤5,000 行，`int(n*0.3) <= warmup_bars` 报 `insufficient_sample`；全 `float64`、`0 inf`、`warmup_bars` 后 `0 NaN`、`nunique > 8`）→ Gate 4（固定切点 + 小扰动/×10/截断，`cut > warmup_bars` 有限重叠 `> 0`）。
-   - PASS 后移入全局 `strategy_search/custom_features/`（同名拒绝）；exit `0`=pass，`1`=门禁失败，`2`=用法/样本不足/IO/symlink/junction/保留名错误。
-   - stdout 严格 **4 键 JSON**（`allow_nan=False`）：
+   - 以**单份 `md_bytes`/`py_bytes` 快照**贯穿校验、执行、哈希；Gate 1（顶层模块属性白名单、禁子模块导入/链式访问、禁 `print`/`for`/`while`/帧与生成器逃逸属性/`format_map`/`backfill`/`np.diff` 的 `prepend`/`append`/模块别名重绑定/`compute` 内引用 `META`）→ Gate 2（仅导入 + 唯一字面量 `META` + 唯一单参 `def compute(df):`、`ewm` 仅允 `span`+`adjust=False`、`talib` 周期显式传入、命名/保留词/Windows 保留设备名/依赖）→ Gate 3（纯 Windows `python -I -B -X utf8` + `compile`/`exec` 零 `__pycache__`、`subprocess.run(timeout=30)` + 最小 env 白名单 + 单线程 BLAS，无 `RLIMIT_AS`；`train` 视图双标的采样 ≤5,000 行，`int(n*0.3) <= warmup_bars` 报 `insufficient_sample`；全 `float64`、`0 inf`、`warmup_bars` 后 `0 NaN`、`nunique > 8`）→ Gate 4（固定切点 + 小扰动/×10/截断，`cut > warmup_bars` 有限重叠 `> 0`；**有限切点检验 ≠ 数学证明**）。
+   - PASS 后持 `wide_parquet_dir\custom_promote.lock`（不放 `custom_features/`）以独占 `open("xb")` 晋升至全局 `strategy_search/custom_features/`（同名拒绝）；exit `0`=pass，`1`=门禁失败，`2`=用法/样本不足/IO/symlink/junction/保留名错误。
+   - stdout 严格 **4 键 JSON**（`ensure_ascii=True, allow_nan=False`）：
      `{"status": "pass|fail", "feature": "...", "failed_gate": "md_schema|meta_mismatch|gate_1|gate_2|gate_3|gate_4|insufficient_sample|internal_error|null", "reason": "..."}`
 
 2. **`python -m data_layer.cli build-base`**（全量重建默认层，并自动衔接自定义层）：
-   - 持 `build.lock`（`msvcrt.locking` 非阻塞）→ `git` 干净 check + `HEAD:data_layer` → 全量 `raw_validate` 非空校验 + `custom_features` Gate 1/2 → 删除 3 个 ID 文件与旧 `default_*` → 直写新 `default_1h`/`default_5m`（`symbols` 一致、`0 inf`）→ 写 `BASE_BUILD_ID` → 执行 `custom` 层构建（`.tmp` → `os.replace` → `CUSTOM_BASE_BUILD_ID`）→ 重建 `train.duckdb`（首次建 `blind.duckdb`）→ 写 `catalog.yaml` → **最后写复合 `BUILD_ID`**。
-   - stdout 严格 **7 键 JSON**（`allow_nan=False`；exit `0`=ok，`1`=阶段失败，`2`=配置/锁/git/IO 错）：
+   - 持 `build.lock`（`msvcrt.locking` 非阻塞）→ `git` 干净 check（同时覆盖 `data_layer` 与 `requirements.lock`）+ `HEAD:data_layer` → 删旧前预检（与 `raw_files` 零交集、`disk_usage`、`>=1` 完整 `1h` bar）+ 全量 `raw_validate` 非空校验 + `custom_features` Gate 1/2 → 删除 3 个 ID 文件与旧 `default_*` → 直写新 `default_1h`/`default_5m`（`symbols` 一致、`0 inf`）→ `merge` 通过写 `BASE_BUILD_ID`（原子 `base_meta.json`）→ 受控最小环境子进程（无 `QUANT_CONFIG`、`timeout=60s`、`print` 不破单行 JSON、每次调用全新 `ns` 并 `pop("META")`、专用 `_SchemaValidationError` 通道严禁回显用户异常原文、全长奇偶截断复验）执行 `custom` 层构建（`.tmp` → `os.replace` → `CUSTOM_BASE_BUILD_ID`）→ 原子发布 `train.duckdb`（首次建/修复半残 `blind.duckdb`）→ 原子写 `catalog.yaml` → **最后写复合 `BUILD_ID`**（`BASE_BUILD_ID` 写入后失败仅删复合 `BUILD_ID`，保留 `BASE_BUILD_ID`）。
+   - stdout 严格 **7 键 JSON**（`ensure_ascii=True, allow_nan=False`；exit `0`=ok，`1`=阶段失败，`2`=配置/锁/git/IO 错）：
      `{"status": "ok|error", "base_build_id": "...", "build_id": "...", "catalog_path": "...", "stage": "raw_validate|aggregate|features|merge|asof|custom|view|null", "warnings": [], "reason": null}`
 
-3. **`python -m data_layer.cli build-custom`**（日常快路径：仅重算自定义层，不碰 `raw_parquet` 与 `default_*`）：
-   - 持 `build.lock` → `git` 干净 check + `HEAD:data_layer` → 校验 `BASE_BUILD_ID`（12 小写 hex）且 `catalog.yaml` 中 `git_tree`/`requirements_lock_sha256`/`talib_version` 与当前一致（不一致直接提示先跑 `build-base`）→ `custom_features` Gate 1/2 → 投影读取 `default_1h`/`default_5m` → 写 `custom_1h.parquet.tmp` / `custom_5m.parquet.tmp`（含 `custom_1h` 内存 `ASOF` 对齐 + `symbols`/键集一致 + `0 inf`）→ 提交阶段先删 `BUILD_ID` → `os.replace` 替换 `custom_*` → 写 `CUSTOM_BASE_BUILD_ID` →（仅 `0 <-> >=1` 切换且需改视图时才动 `train.duckdb`，正常不动两库）→ 覆写 `catalog.yaml` → **最后写新复合 `BUILD_ID`**。
-   - stdout 与 `build-base` 同构 **7 键 JSON**（`warnings` 通常为 `[]`）。
+3. **`python -m data_layer.cli build-custom`**（日常快路径：仅重算自定义层，**零重算默认 TA-Lib 注册表，允许已批准自定义特征显式调用 TA-Lib**）：
+   - 持 `build.lock` → `git` 干净 check（同时覆盖 `data_layer` 与 `requirements.lock`）+ `HEAD:data_layer` → 校验 `BASE_BUILD_ID`（12 小写 hex）且 `catalog.yaml` 中 `git_tree`/`requirements_lock_sha256`/`talib_version` 与当前一致（不一致直接提示先跑 `build-base`）→ `custom_features` Gate 1/2 → 投影读取 `default_1h`/`default_5m` → 在受控最小环境子进程（同 `build-base`：`timeout=60s`、无 `QUANT_CONFIG`、零 `__pycache__`、`_SchemaValidationError`、全长奇偶截断复验）写 `custom_1h.parquet.tmp` / `custom_5m.parquet.tmp`（含 `custom_1h` 内存 `ASOF` 对齐 + `symbols`/键集一致 + `0 inf`；仅 `5m` 自定义特征时允许 `custom_1h.parquet` 为 0 行）→ 提交阶段先删 `BUILD_ID` → `os.replace` 替换 `custom_*` → 写 `CUSTOM_BASE_BUILD_ID` → 原子覆写 `catalog.yaml` → **最后写新复合 `BUILD_ID`**。
+   - stdout 与 `build-base` 同构 **7 键 JSON**（`ensure_ascii=True, allow_nan=False`）。
 
 ---
 
@@ -202,7 +202,7 @@ custom:
   - `direction`、`run_id` 与 `filename.yaml` 主干均须满足 `[a-z][a-z0-9_]{0,63}` + 禁 PyYAML 保留词 + 禁 Windows 保留设备名；`filename.yaml` 仅基名（禁 `/`、`\`、`..`、盘符 `C:`、ADS `:`）；`iter` 为非负整数（拒 `bool`）。
   - 策略读取路径：`strategy_search/directions/<direction>/<run_id>/strategies/<filename.yaml>`。
   - 报告输出路径（自动派生，禁覆写）：`strategy_search/directions/<direction>/<run_id>/reports/iter_{iter:04d}.yaml`（`open(..., "x", encoding="utf-8", newline="\n")`；父目录 `mkdir(parents=True, exist_ok=True)`）。
-  - 台账追加路径：持同目录 `trials.jsonl.lock` 的 `msvcrt.locking` 排他锁后追加 `strategy_search/directions/<direction>/<run_id>/trials.jsonl`。
+  - 台账追加路径与崩溃恢复（`C06`）：持同目录 `trials.jsonl.lock` 的 `msvcrt.locking` 排他锁后追加 `strategy_search/directions/<direction>/<run_id>/trials.jsonl`；报告 `open('x')` 独占创建后，若追加 `trials.jsonl` 前崩溃则该 `iter` 视作孤儿报告（另开新 `iter`，禁静默覆写）；追加前检查 `trials.jsonl` 非空时末字节必须为 `\n`，若发现半行/非法 JSON 直接拒写报 `internal` 交人工修复。
   - 全部目录与目标文件均经 `is_symlink()` + `is_junction()` + `is_relative_to()` 校验；stdout `< 1KB` 单行 JSON（`allow_nan=False`）；exit `0`=ok，`1`=error（仍写 `report.yaml` 与错误行 `trials.jsonl`）。
 - **人工盲测入口（绝不写任何 `trials.jsonl`）**：
   ```powershell
@@ -242,13 +242,13 @@ overall:                         # 0 笔时依赖样本字段为 null
   total_return_sum: 0.1704
   total_return_compound: 0.1773
   avg_return: 0.0012
-  geo_mean_return: 0.00115
+  geo_mean_return: 0.00115       # 任一笔 1+r<=0 或 Σlog1p(r)>709 -> null; 否则 expm1(mean(log1p(r))) (C02)
   profit_factor: 1.48            # 0/平盘->null; 无亏有盈->999.0; 无盈有亏->0.0
-  sharpe: 0.1135                 # n<2/全等/std==0->null
-  max_drawdown_ledger: 0.0412
-  max_drawdown_combined: 0.0412
+  sharpe: 0.1135                 # ddof=1 不年化 mean(r)/std(r, ddof=1); n<2/全等/std==0->null (C02)
+  max_drawdown_ledger: 0.0412    # 加法累计 C_0=0, C_k=Σr_1..r_k, max(max(0,C_1..C_k)-C_k) (C02)
+  max_drawdown_combined: 0.0412  # 按 (exit_ts, symbol, direction) 确定性合并后同一加法台账 (C02)
   avg_hold_bars: 18.4
-  reentry_signal_count: 27
+  reentry_signal_count: 27       # 含 SL/TP/exit_sig/max_hold_bars 触发退出抑制重入事件; 末根 eod_close 不计 (C02)
   exit_reasons:
     system_stop: 0
     stop_loss: 21
@@ -261,10 +261,10 @@ by_direction:
   long: { ... }
   short: null
 
-by_year:
+by_year:                         # 按 exit_ts 所在 UTC 年份归属，每年重置 C_0=0 (C02)
   "2020": { trade_count: 31, win_rate: 0.5161, total_return_sum: 0.042, profit_factor: 1.41, sharpe: 0.102, max_drawdown_ledger: 0.025 }
 
-by_symbol:
+by_symbol:                       # stop_hit_rate = (stop_loss+system_stop)/trade_count, 0笔->null (C02)
   EUR_USD: { trade_count: 142, win_rate: 0.5211, total_return_sum: 0.1704, profit_factor: 1.48, sharpe: 0.1135, max_drawdown_ledger: 0.0412, stop_hit_rate: 0.1479 }
 ```
 
@@ -283,7 +283,7 @@ by_symbol:
 
 ## 六、仓库外 `config.yml` Schema（Windows 示例，由 `QUANT_CONFIG` 唯一定位）
 
-- 严格拒绝未知键/缺失键/重复键/anchor/alias/merge `<<`/未引号保留词；YAML 解析错 `raise ... from None`；`redact()` 脱敏为 `<REDACTED_PAR_URL>`；文件哈希用流式 `hashlib.file_digest()`；`Path(raw).is_absolute()` 在 Windows 要求带盘符（如 `D:\...` 或 `D:/...`）。
+- 严格拒绝未知键/缺失键/重复键/anchor/alias/merge `<<`/未引号保留词；YAML 解析错 `raise ... from None`；四目录互不重叠/包含且与 `REPO_ROOT` 隔离、拒 UNC 路径；`OciConfig.par_url` 设 `repr=False`；`redact()` 大小写不敏感并拆分 `/p/...` 脱敏为 `<REDACTED_PAR_URL>`；文件哈希用流式 `hashlib.file_digest()`；`Path(raw).is_absolute()` 在 Windows 要求带盘符（如 `D:\...` 或 `D:/...`）。
 
 ```yaml
 oci:
@@ -305,7 +305,7 @@ paths:
 2. **防假通过硬规则**：所有 `pytest.raises` 必带 `match=`；真平盘；覆盖 `len=0/1/2`、`t=0`、镜像对称、golden slice、边界时间戳、空表/非空表一致、**开发者模式已开故 symlink + NTFS junction 双测试均不 skip（`skipped=0`）**。
 3. **CI（`windows-latest`）**：干净 Windows Python 3.12 venv 按 `requirements.lock` 装运行时（同源 TA-Lib wheel）→ 装 dev 工具 → `pip check` + `ruff` + `mypy` + 卸载 `QUANT_CONFIG` 跑 `pytest`（`if: always()`）。
 4. **`scripts/oci_backup.py` 备份契约（4 项白名单）**：
-   - **仅**备份/恢复 `strategy_search/` 下 **4 项核心资产**：`_drafts/`、`custom_features/`、`catalog.yaml`、`directions/`（`os.walk(..., followlinks=False)`，拒 symlink 与 junction，拒 `.parquet`/`.duckdb`/`.duckdb.wal`，自动跳过 `*.lock` 与 `.gitkeep`）；
+   - **仅**备份/恢复 `strategy_search/` 下 **4 项核心资产**：`_drafts/`、`custom_features/`、`catalog.yaml`、`directions/`（`os.walk(..., followlinks=False)`，拒 symlink 与 junction，拒 `.parquet`/`.duckdb`/`.duckdb.wal`，自动跳过 `*.lock`、`.gitkeep` 与 `__pycache__/`）；
    - 备份归档 `directions/` 下每个 `trials.jsonl` 前，持同目录 `trials.jsonl.lock` 的短时 `msvcrt.locking` 排他锁；归档内必含 **`manifest.sha256`**（POSIX `/` 相对路径 + sha256）；
    - 恢复**必传 `--to <dir>`**（非空拒覆除非 `--force`），严格按 **`.partial` → `testzip()` → 验 `manifest.sha256` → 仅落盘 4 项白名单且默认不覆盖已存在文件** 顺序执行；
    - 禁凭字节 `size` 判同跳过；OCI 返回 `401/403` 立即失败；全输出经 `redact()` 脱敏（零 `objectstorage`）；
