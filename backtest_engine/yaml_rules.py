@@ -197,6 +197,8 @@ def _validate_strategy_id(value: object) -> str:
         raise YamlRuleError("strategy_id must be a string")
     if not _IDENT_RE.fullmatch(value):
         raise YamlRuleError(f"strategy_id does not match [a-z][a-z0-9_]{{0,63}}: {value!r}")
+    if value in _RESERVED_YAML_WORDS:
+        raise YamlRuleError(f"strategy_id must not be a PyYAML reserved word: {value!r}")
     if value in _WINDOWS_RESERVED_NAMES:
         raise YamlRuleError(f"strategy_id must not be a Windows reserved device name: {value!r}")
     return value

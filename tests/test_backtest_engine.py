@@ -2190,10 +2190,10 @@ def test_r1_b3_n2_yaml_rules_strict_tags_overflow_and_literals() -> None:
             parse_strategy_yaml(payload, valid_columns=_VALID_COLS)
         assert exc_info.value.error_kind == "yaml_schema", f"case={label}"
 
-    # Normal literals and quoted strategy_id "on" must pass
+    # Normal numeric literals must pass with non-reserved strategy_id
     for val in ("0", "6", "240", "-5", "0.0", "-0.0", "1.0e-5", "1.0e+5"):
         ok_yaml = (
-            'strategy_id: "on"\n'
+            'strategy_id: "strat_lit_ok"\n'
             'symbols: ["EUR_USD"]\n'
             "long:\n"
             "  entry:\n"
@@ -2202,7 +2202,22 @@ def test_r1_b3_n2_yaml_rules_strict_tags_overflow_and_literals() -> None:
             "    less: [rsi_12, 0]\n"
         )
         rule = parse_strategy_yaml(ok_yaml, valid_columns=_VALID_COLS)
-        assert rule.strategy_id == "on"
+        assert rule.strategy_id == "strat_lit_ok"
+
+    # All 7 quoted PyYAML reserved words must be rejected as strategy_id
+    for word in ("on", "off", "yes", "no", "true", "false", "null"):
+        bad_id_yaml = (
+            f'strategy_id: "{word}"\n'
+            'symbols: ["EUR_USD"]\n'
+            "long:\n"
+            "  entry:\n"
+            "    greater: [rsi_12, 50]\n"
+            "  exit:\n"
+            "    less: [rsi_12, 30]\n"
+        )
+        with pytest.raises(YamlRuleError, match="reserved word") as exc_info:
+            parse_strategy_yaml(bad_id_yaml, valid_columns=_VALID_COLS)
+        assert exc_info.value.error_kind == "yaml_schema", f"reserved strategy_id={word!r}"
 
 
 def test_r1_b3_b4_b5_runner_db_symlinks_strategy_id_and_python_str(
@@ -2567,6 +2582,30 @@ def test_r1_n3_run_blind_rejects_ads_device_trailing_trials_and_reports_seg(tmp_
     )
     assert rc_j == 1
 
+    # Positive: blind_reports_dir itself containing a 'reports' segment must be allowed
+    blind_reports_dir = tmp_path / "reports" / "blind"
+    blind_reports_dir.mkdir(parents=True, exist_ok=True)
+    cfg_parent_reports = tmp_path / "data" / "config_parent_reports.yml"
+    cfg_parent_reports.write_text(
+        _make_stage3c_config_text(
+            tmp_path / "data",
+            blind_dir=blind_reports_dir,
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    out_ok_rep = blind_reports_dir / "ok_parent_reports.yaml"
+    rc_ok, out_ok = run_blind(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        out_report=out_ok_rep,
+        config_path=cfg_parent_reports,
+        workspace_root=env["ws_root"],
+    )
+    assert rc_ok == 0, out_ok
+    assert out_ok_rep.is_file()
+
 
 def test_r1_n4_config_disjoint_case_insensitive_trailing_dot_and_ads(tmp_path: Path) -> None:
     from backtest_engine.config import ConfigError as BtConfigError
@@ -2859,6 +2898,9 @@ def test_r1_mutation_goldens_concurrency_null_short_e2e_and_signals(tmp_path: Pa
     assert rep_s["actual_end_ts"] == "2024-01-01T02:00:00"
     assert rep_s["overall"]["trade_count"] == 1
     assert rep_s["overall"]["exit_reasons"]["eod_close"] == 1
+    assert rep_s["overall"]["total_return_sum"] == pytest.approx(
+        (0.99 - 0.996) / 0.99, rel=1e-12, abs=0.0
+    )
     assert rep_s["by_direction"]["long"] is None
     assert rep_s["by_direction"]["short"]["trade_count"] == 1
 
@@ -2867,22 +2909,94 @@ def test_r1_mutation_goldens_concurrency_null_short_e2e_and_signals(tmp_path: Pa
     assert row_s["directions"] == ["short"]
     assert row_s["strategy_sha256"] == expected_sha12
 
+    # Dedicated NULL warm-up guard: bar 0 rsi_12=None, remaining bars rsi_12=50.0, entry < 30.0 -> 0 trades
+    env_n = _setup_stage3c_env(tmp_path / "null_warmup")
+    p_n = (env_n["wide_dir"] / "t1_null.parquet").as_posix()
+    con_n = duckdb.connect(":memory:")
+    try:
+        con_n.execute(
+            """
+            CREATE TABLE dn (
+                symbol VARCHAR, ts TIMESTAMP,
+                bid_open DOUBLE, bid_high DOUBLE, bid_low DOUBLE, bid_close DOUBLE,
+                ask_open DOUBLE, ask_high DOUBLE, ask_low DOUBLE, ask_close DOUBLE,
+                rsi_12 DOUBLE
+            )
+            """
+        )
+        con_n.executemany(
+            "INSERT INTO dn VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("EUR_USD", "2024-01-01 00:00:00", 1.00, 1.01, 0.995, 1.00, 1.001, 1.011, 0.996, 1.001, None),
+                ("EUR_USD", "2024-01-01 01:00:00", 1.00, 1.01, 0.995, 1.00, 1.001, 1.011, 0.996, 1.001, 50.0),
+                ("EUR_USD", "2024-01-01 02:00:00", 0.99, 1.00, 0.985, 0.995, 0.991, 1.001, 0.986, 0.996, 50.0),
+            ],
+        )
+        con_n.execute(f"COPY dn TO '{p_n}' (FORMAT PARQUET)")
+    finally:
+        con_n.close()
+    db_con_n = duckdb.connect(str(env_n["duck_dir"] / "train.duckdb"))
+    try:
+        db_con_n.execute(f"CREATE OR REPLACE VIEW features_1h AS SELECT * FROM read_parquet('{p_n}')")
+    finally:
+        db_con_n.close()
+    env_n["strat_path"].write_text(
+        _base_yaml(
+            strategy_id="strat_null_warmup",
+            timeframe="1h",
+            extra_top="stop_loss_pct: 0.02\n",
+            long_block=(
+                "long:\n"
+                "  entry:\n"
+                "    less: [rsi_12, 30.0]\n"
+                "  exit:\n"
+                "    greater: [rsi_12, 70.0]\n"
+            ),
+            short_block="",
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc_n, out_n = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="null warmup zero trades",
+        config_path=env_n["cfg"],
+        workspace_root=env_n["ws_root"],
+    )
+    assert rc_n == 0, out_n
+    r1_n = env_n["ws_root"] / "strategy_search" / "directions" / "demo_dir" / "r1"
+    rep_n = yaml.safe_load((r1_n / "reports" / "iter_0000.yaml").read_text(encoding="utf-8"))
+    assert rep_n["overall"]["trade_count"] == 0
+
     # Subprocess CLI rc == 0 smoke check on real module
     env_cli = _setup_stage3c_env(tmp_path / "cli_ok")
+    repo_root = Path(__file__).resolve().parent.parent
+    ws_root_repr = repr(str(env_cli["ws_root"]))
+    cli_script = (
+        "from pathlib import Path; "
+        "import backtest_engine.runner as r; "
+        f"r.REPO_ROOT = Path({ws_root_repr}); "
+        "raise SystemExit(r.main(["
+        "'run-train', '--direction', 'demo_dir', '--run', 'r1', "
+        "'--strategy', 'strat_a.yaml', '--iter', '0', '--hypothesis', 'cli smoke'"
+        "]))"
+    )
     sub_env = {**os.environ, "QUANT_CONFIG": str(env_cli["cfg"])}
     res_cli = subprocess.run(
-        [
-            sys.executable, "-m", "backtest_engine.runner",
-            "run-train", "--direction", "demo_dir", "--run", "r1",
-            "--strategy", "strat_a.yaml", "--iter", "0", "--hypothesis", "cli smoke",
-        ],
+        [sys.executable, "-c", cli_script],
         env=sub_env,
-        cwd=str(env_cli["ws_root"]),
+        cwd=str(repo_root),
         capture_output=True,
         text=True,
         encoding="utf-8",
         check=False,
     )
-    assert res_cli.returncode == 1 or res_cli.returncode == 0
+    assert res_cli.returncode == 0, f"stdout={res_cli.stdout!r} stderr={res_cli.stderr!r}"
+    cli_payload = json.loads(res_cli.stdout.strip())
+    assert cli_payload["status"] == "ok"
+    assert cli_payload["trade_count"] >= 1
 
 

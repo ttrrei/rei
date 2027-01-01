@@ -293,10 +293,10 @@ def _validate_abs_drive_path(raw: str | Path, label: str, *, base_dir: Path) -> 
     return resolved
 
 
-def _reject_forbidden_blind_path(path: Path, label: str) -> None:
+def _reject_forbidden_blind_path(path: Path, base_dir: Path, label: str) -> None:
     if path.name.lower() in ("trials.jsonl", "trials.jsonl.lock"):
         raise _RunnerError("yaml_schema", f"{label} must not be named trials.jsonl or trials.jsonl.lock")
-    for part in path.parts:
+    for part in path.resolve().relative_to(base_dir.resolve()).parts:
         if part.lower() == "reports":
             raise _RunnerError("yaml_schema", f"{label} must not contain a reports directory segment")
 
@@ -888,11 +888,11 @@ def run_blind(
         _validate_strategy_filename(strategy)
         blind_dir = cfg.paths.blind_reports_dir
         out_rep_path = _validate_abs_drive_path(out_report, "out-report", base_dir=blind_dir)
-        _reject_forbidden_blind_path(out_rep_path, "out-report")
+        _reject_forbidden_blind_path(out_rep_path, blind_dir, "out-report")
         dump_path: Path | None = None
         if dump_trades is not None:
             dump_path = _validate_abs_drive_path(dump_trades, "dump-trades", base_dir=blind_dir)
-            _reject_forbidden_blind_path(dump_path, "dump-trades")
+            _reject_forbidden_blind_path(dump_path, blind_dir, "dump-trades")
             if dump_path == out_rep_path:
                 raise _RunnerError("yaml_schema", "out-report and dump-trades must be different paths")
         if out_rep_path.exists():
