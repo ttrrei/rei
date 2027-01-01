@@ -1,6 +1,6 @@
 # 三层接口与交互契约规范（`INTERFACES.md`）
 
-> **版本**：`v4.1.0`（2027-01-01，对齐封板 `layer1-v1.1` 实现细节 + 冻结 Layer 2 契约空白 `C02`/`C03`/`C06`）
+> **版本**：`v4.1.0`（2027-01-02 同步：`layer1-v1.1`+`G0` 与 `layer2-v1.0` 已封板，补录 Stage 4a/4b 与本地干净 venv 口径）
 >
 > **配套文档**：`docs/DECISIONS.md` (`v4.1.0`)｜单 Repo 三子目录（`data_layer/`、`backtest_engine/`、`strategy_search/`）｜目标环境：**Windows 10/11（开发者模式已开启）、Python `>=3.12,<3.13`**。
 
@@ -303,7 +303,7 @@ paths:
 
 1. **测试隔离（`tests/conftest.py`）**：启动检查 `QUANT_CONFIG` 落入 `tmp_path` 外即报错拒跑；会话末只读核对 `strategy_search/` **4 项核心资产**（`_drafts/`、`custom_features/`、`catalog.yaml`、`directions/`）元数据未变。
 2. **防假通过硬规则**：所有 `pytest.raises` 必带 `match=`；真平盘；覆盖 `len=0/1/2`、`t=0`、镜像对称、golden slice、边界时间戳、空表/非空表一致、**开发者模式已开故 symlink + NTFS junction 双测试均不 skip（`skipped=0`）**。
-3. **CI（`windows-latest`）**：干净 Windows Python 3.12 venv 按 `requirements.lock` 装运行时（同源 TA-Lib wheel）→ 装 dev 工具 → `pip check` + `ruff` + `mypy` + 卸载 `QUANT_CONFIG` 跑 `pytest`（`if: always()`）。
+3. **CI / 干净环境验证**：原规划 `windows-latest` CI（本机当前不跑 GitHub Actions CI，以新建干净 Windows Python 3.12 venv 等价执行）：按 `requirements.lock` 装运行时 → 装 dev 工具 → `pip check` + `ruff` + `mypy data_layer backtest_engine strategy_search` + 卸载 `QUANT_CONFIG` 全量跑 `pytest`（`skipped=0`）。
 4. **`scripts/oci_backup.py` 备份契约（4 项白名单）**：
    - **仅**备份/恢复 `strategy_search/` 下 **4 项核心资产**：`_drafts/`、`custom_features/`、`catalog.yaml`、`directions/`（`os.walk(..., followlinks=False)`，拒 symlink 与 junction，拒 `.parquet`/`.duckdb`/`.duckdb.wal`，自动跳过 `*.lock`、`.gitkeep` 与 `__pycache__/`）；
    - 备份归档 `directions/` 下每个 `trials.jsonl` 前，持同目录 `trials.jsonl.lock` 的短时 `msvcrt.locking` 排他锁；归档内必含 **`manifest.sha256`**（POSIX `/` 相对路径 + sha256）；

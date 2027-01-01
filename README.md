@@ -105,11 +105,11 @@ flowchart TB
 | 数据底座 | **已实现**（`layer1-v1.1`） | `data_layer.cli check-feature <name>` | 全局 `_drafts/<name>.{md,py}` 跑 4 门禁，PASS 独占晋升 `custom_features/` | AI / 人工 | 4 键 JSON（`ensure_ascii=True`）；`custom_promote.lock` |
 | 数据底座 | **已实现**（`layer1-v1.1`） | `data_layer.cli build-base` | 校验 raw、删旧直写 `default_5m/1h.parquet`、衔接 `custom`、原子建库、写 3 ID | **人工** | `msvcrt` 锁；禁与回测并行；保留 `BASE_BUILD_ID` |
 | 数据底座 | **已实现**（`layer1-v1.1`） | `data_layer.cli build-custom` | **快路径**：零重算默认 TA-Lib 注册表（允许已批准自定义特征显式调用 TA-Lib），重建 `custom_*` | **人工** | `.tmp` + `os.replace`；不动 `default_*` 与 `blind.duckdb` |
-| 回测引擎 | 规划中（Layer 2） | `backtest_engine.runner run-train --direction <dir> --run <run> --strategy <file.yaml> --iter <n> --hypothesis "<text>"` | 孤岛训练回测，写 `reports/iter_0001.yaml` 并追加孤岛 `trials.jsonl` | AI / 人工 | 拒 `--track-id`/`--dump-trades`/`--out-report` |
-| 回测引擎 | 规划中（Layer 2） | `backtest_engine.runner run-blind --direction <dir> --run <run> --strategy <file.yaml> --out-report <path> [--dump-trades <path>]` | 终极盲测，可选导出 CSV | **仅人工** | 锁死 `blind_reports_dir`；永不写 `trials.jsonl` |
-| 搜索辅助 | 规划中（Layer 3） | `strategy_search.pack_web --direction <dir> --run <run> [--last <n>] [--out <file>]` | 打包全局 `prompt.md` + `catalog.yaml` + 指定孤岛上下文 | 人工 | 零 `QUANT_CONFIG`/`config.yml` |
-| 搜索辅助 | 规划中（Layer 3） | `strategy_search.unpack_web --direction <dir> --run <run> --input <file>` | 策略落本孤岛 `strategies/`，特征草稿落全局 `_drafts/` | 人工 | 拒穿越/盘符/保留名/symlink/junction；绝不执行 `.py` |
-| 搜索辅助 | 规划中（Layer 3） | `strategy_search.run_gemini --direction <dir> --run <run> --iter <n> [--model <name>]` | 单次调 Gemini API 落盘 | 人工 | 仅从 `$env:GEMINI_API_KEY` 读 key |
+| 回测引擎 | **已实现**（`layer2-v1.0`） | `backtest_engine.runner run-train --direction <dir> --run <run> --strategy <file.yaml> --iter <n> --hypothesis "<text>"` | 孤岛训练回测，写 `reports/iter_0001.yaml` 并追加孤岛 `trials.jsonl` | AI / 人工 | 拒 `--track-id`/`--dump-trades`/`--out-report` |
+| 回测引擎 | **已实现**（`layer2-v1.0`） | `backtest_engine.runner run-blind --direction <dir> --run <run> --strategy <file.yaml> --out-report <path> [--dump-trades <path>]` | 终极盲测，可选导出 CSV | **仅人工** | 锁死 `blind_reports_dir`；永不写 `trials.jsonl` |
+| 搜索辅助 | 规划中（Stage 4a） | `strategy_search.pack_web --direction <dir> --run <run> [--last <n>] [--catalog compact\|full\|none] [--feedback <path>] [--draft <name>] [--out <file>]` | 打包全局 `prompt.md` + `catalog.yaml` + 指定孤岛上下文 | 人工 | 零 `QUANT_CONFIG`/`config.yml` |
+| 搜索辅助 | 规划中（Stage 4a） | `strategy_search.unpack_web --direction <dir> --run <run> [--input <file>] [--overwrite-draft] [--overwrite-strategy]` | 策略落本孤岛 `strategies/`，特征草稿落全局 `_drafts/` | 人工 | 拒穿越/盘符/保留名/symlink/junction；绝不执行 `.py` |
+| 搜索辅助 | 规划中（Stage 4b） | `strategy_search.run_gemini --direction <dir> --run <run> --iter <n> [--model <name>]` | 单次调 Gemini API 落盘 | 人工 | 仅从 `$env:GEMINI_API_KEY` 读 key |
 | 运维转换 | **已实现**（仓库外脚本） | `scripts/convert_*`、`scripts/oanda_backfill_m1.py` | 上游原始数据转换为 `raw_parquet/`（允许使用 `pyarrow`） | 人工 | 独立运维脚本，不入 `oci_backup.py` |
 | 运维备份 | 规划中（Stage 4.5） | `scripts/oci_backup.py backup` / `list` / `restore --to <dir> [--archive <name>] [--force]` | 备份/查看/恢复 **4 项核心资产** | 人工 | 跳 `*.lock`、`__pycache__/`；禁碰 Parquet/DuckDB；脱敏 |
 
@@ -304,7 +304,7 @@ pytest -v -rsxX --junitxml="$env:TEMP\pytest.xml"
 pytest --collect-only -q | Select-Object -Last 1
 Select-String -Path tests\*.py, pyproject.toml -Pattern "skip|xfail|importorskip|addopts|deselect"
 
-# 静态检查（strategy_search/ 有 .py 前运行 mypy data_layer backtest_engine）
+# 静态检查（Stage 4a 落地 strategy_search/*.py 后加 strategy_search）
 ruff check .
 mypy data_layer backtest_engine
 

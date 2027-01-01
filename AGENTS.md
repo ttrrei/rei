@@ -1,6 +1,6 @@
 # AGENTS.md — 编码执行守则（仅约束 Coding Agent，不用于策略搜索）
 
-> **版本**：`v4.1.0`（2027-01-01，纯 Windows 10/11 + 两层 Parquet + 多孤岛 `directions/`）｜**适用对象**：按 `docs/BUILD_PLAN.md` 施工的 Coding Agent  
+> **版本**：`v4.1.0`（2027-01-02 状态同步：L1 `layer1-v1.1` + `G0` 与 L2 `layer2-v1.0` 均已封板，纯 Windows 10/11 + 两层 Parquet + 多孤岛 `directions/`）｜**适用对象**：按 `docs/BUILD_PLAN.md` 施工的 Coding Agent  
 > 遇到任何细节，一律回查唯一事实源；严禁凭记忆猜测。
 
 ## 1. 唯一规范、优先级与章节路由
@@ -20,13 +20,13 @@
 | Stage 1 | `I §二.1/§二.2`、`D §二.1` | `duckdb_util`（含 `msvcrt` `file_lock`）/ `validate_raw` / `aggregate` + `make_raw_1m()` |
 | Stage 2a | `I §二.3` | `talib_registry.py`（33 项排除已冻结，直接搬迁校验） |
 | Stage 2b | `I §二.1/§二.2/§三/§四.2`、`D §二.2/§二.5` | Gate 1/2 + `features`（`default`/`custom` 拆分）+ `build`（`build-base`/`build-custom` + 3 ID）+ `cli` |
-| Stage 2c | `I §四`、`D §二.6` | Gate 3/4（纯 Windows `python -I -B -X utf8`）+ `check-feature` → **L1-a → `layer1-v1.1` → L1-b（`G0`）** |
+| Stage 2c | `I §四`、`D §二.6` | **[已完成]** Gate 3/4 + `check-feature` → `layer1-v1.1`（`4c7d568`）+ `G0`（`BASE=c0b3a6c56b8e`, `BUILD=f40e3d1d808e`） |
 | Stage 3a | `I §五.1`、`D §三.1` | `yaml_rules` / `signals` |
 | Stage 3b | `I §五.3/§五.4`、`D §三.2/§三.3` | `matcher` / `metrics` |
-| Stage 3c | `I §二.1/§五.2/§五.5/§六`、`D §三.3` | `config` / `duckdb_util` / `runner`（`--direction --run --strategy`，三 ID 严校）→ **L2 → `layer2-v1.0`** |
-| Stage 4 | `I §四`、`D §四` | `prompt.md` / `pack_web` / `unpack_web` / `run_gemini` / `README` |
-| Stage 4.5 | `I §七.4`、`D §一.6/§五.32` | `scripts/oci_backup.py`（4 项白名单、跳 `*.lock`）+ `scripts/canary/` |
-| Stage 5 | `I §七.3`、`D §六` | `windows-latest` CI → **L3 → `layer3-v1.0`** |
+| Stage 3c | `I §二.1/§五.2/§五.5/§六`、`D §三.3` | **[已完成]** `config` / `duckdb_util` / `runner` + `L2-10` 冒烟 → `layer2-v1.0`（`29b3661`） |
+| Stage 4a/4b | `I §四`、`D §四` | 4a（当前）：`prompt.md` / `pack_web`（紧凑 catalog + `$env:TEMP\rei_web\`）/ `unpack_web`（行哨兵 + 预校验 + `notes` 锁写 + 读 `prompt.md` 禁词）/ `README`；4b（紧接 4a、L3 封板前）：`run_gemini`（stdlib `urllib.request`） |
+| Stage 4.5 | `I §七.4`、`D §一.6/§五.32` | `scripts/oci_backup.py`（4 项白名单、跳 `*.lock`）+ `scripts/canary/` + 日常 `.ps1` 短命令（`data`/`backtest`/`blind` 二次确认/`backup`/`check`） |
+| Stage 5 | `I §七.3`、`D §六` | 干净 Windows Py3.12 venv 全量校验（不跑 GitHub Actions CI）→ **L3 → `layer3-v1.0`** |
 
 ## 2. 绝对红线（违反任一条即停）
 
@@ -37,7 +37,7 @@
 - **真实 `D:\quant_data\` 与 `strategy_search\` 核心 4 项资产权限**：
   - 默认严禁触碰真实 `D:\quant_data\` 与 `strategy_search\` **4 项核心资产**（`_drafts/`、`custom_features/`、`catalog.yaml`、`directions/`）；`strategy_search/` 下的 `.py`/`.md` 正常可写。
   - 人工执行项：① Stage -1 正式 `raw_parquet\` 体检与 `blind.duckdb` 兼容打开；② Stage 1 抽取 2 品种 `< '2025-01-01'` 片段；③ `L1-b` 21 品种正式 `build-base`（`G0`）。
-  - 唯一授权真机步骤（Stage 3c）：`G0` 就绪且人工回复 `go` 后，在 **scratch clone + 临时 config 只读真实 `train.duckdb` + 一次性 `--direction smoke_dir --run smoke_01`** 跑 `run-train`，确认真实资产不变。
+  - **[已完成]** 唯一授权真机步骤（Stage 3c `L2-10`）：已在 scratch clone + 临时 config 只读真实 `train.duckdb` 跑通 `5m`(5.72s)/`1h`(1.81s)/`5m+_1h`(8.37s)/坏列(`rc=1`)，`ASSETS_UNCHANGED=True`。
 - **纯 Windows 禁区与工程底线**：
   - 严禁引入 `fcntl`、`os.O_NOFOLLOW`、`resource`、`/proc`、`MALLOC_ARENA_MAX`、`ctypes` Job Object 或第三方锁库（`filelock`/`portalocker`）。
   - 所有文本读写与 `subprocess.run(..., text=True)` 强制 `encoding="utf-8"`（写出 `newline="\n"`）；路径校验同时拦 `is_symlink()` 与 `is_junction()`；标识名校验同时拦 PyYAML 保留词与 Windows 保留设备名；落盘相对路径与 SQL 路径统一 `.as_posix()`。

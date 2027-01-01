@@ -1,6 +1,6 @@
 # 开工步骤与项目骨架（`BUILD_PLAN.md`）
 
-> **版本**：`v4.1.0`（2027-01-01，对齐封板 `layer1-v1.1` 实现细节 + 冻结 Layer 2 契约空白 `C02`/`C03`/`C06`）
+> **版本**：`v4.1.0`（2027-01-02 同步：`layer1-v1.1`+`G0` 与 `layer2-v1.0` 已封板，Stage 4 拆为 4a/4b，Stage 4.5 增 `.ps1` 短命令）
 >
 > **基准规范**：`docs/DECISIONS.md` (`v4.1.0`)、`docs/INTERFACES.md` (`v4.1.0`)。三层封板（`layer3-v1.0`）后本文件归档。
 
@@ -218,7 +218,7 @@ strategy_search/catalog.yaml
 - **补充**：`data_layer/gates.py`（Gate 3/4：`subprocess.run(timeout=30)` + 最小 env 白名单 + 单线程 BLAS，无 `resource`/`RLIMIT_AS`/`/proc`/`MALLOC_ARENA_MAX`，`encoding="utf-8"`）、`data_layer/cli.py`（`check-feature` 4 键 JSON）。
 - **验收判据**：8 个正例全 PASS 自动移入全局 `custom_features/`；常数列/bool/warmup 后 `NaN`/`inf`/前视 z-score/`insufficient_sample`/`blind` 注释/`resample`/CoW 陷阱/同名/坏名（含 `con`/`nul`）/symlink/junction 全拒；`print()` 污染不破 JSON；**`INV-L1`（新增 1 `5m` + 1 `1h` 后仅跑 `build-custom`）**：`default_*.parquet`、`BASE_BUILD_ID`、`blind.duckdb`（`inode`+`mtime`）全不变，旧列逐列 bit-equal，`CUSTOM_BASE_BUILD_ID == BASE_BUILD_ID`，`BUILD_ID` 必变；`build-custom` 对 `custom_features/` 仅重跑 Gate 1/2 + 未抽样标的 `0 inf` 定位。
 - **→ 执行 `L1-a` 独立黑盒验收（`LAYER_ACCEPTANCE.md §二`），通过即由人工打 `layer1-v1.1`（最新封板 tag）。**
-- **→ 在 `layer1-v1.1` 上跑 `L1-b`（21 品种 `build-base`，日志放 `D:\quant_data\`，记基线 `G0` 与 `warnings` 人工结论；期间可并行写 Stage 3a/3b 纯函数）。**
+- **→ [已完成 `G0`] `layer1-v1.1` 21 品种 `build-base`（`build_base_20261231T233714Z.log`，耗时 ~3h26m，`TMP_COUNT=0`，D 盘剩 `355.51 GiB`）：`BASE_BUILD_ID=CUSTOM_BASE_BUILD_ID=c0b3a6c56b8e`、`BUILD_ID=f40e3d1d808e`、`default_5m=81.358 GiB`、`default_1h=6.405 GiB`、`train.duckdb` `6,561,835` / `551,067` 行且首根 `ema_240` 与 `adx_120_1h` 全 0 NULL。**
 
 ---
 
@@ -232,24 +232,26 @@ strategy_search/catalog.yaml
   - **`--direction <dir> --run <run_id> --strategy <filename.yaml> --iter <n> --hypothesis "<text>"`**（硬拒 `--track-id`/`--out-report`/`--attribution`/`--dump-trades`/`--par-url`/`--token`）；报告落 `directions/<dir>/<run>/reports/iter_{iter:04d}.yaml`（`open('x')`）；`msvcrt.locking` 锁 `trials.jsonl.lock` 追加 `trials.jsonl`（POSIX `/` `report_path`）；**双孤岛并行互不碰撞**；
   - `run-blind` 接收 `--direction --run --strategy --out-report [--dump-trades]`（输出锁死 `blind_reports_dir`，绝不写任何 `trials.jsonl`）；
   - 真机冒烟（前置：`G0`）：scratch clone + 一次性 `--direction smoke_dir --run smoke_01` 只读真实 `train.duckdb` 跑 `5m`、`1h`、引 `*_1h` 的 `5m`、以及 `5m` 裸引 `1h` 列报错（另验 1 次自定义特征回测），确认真实资产未变。
-- **→ 执行 `§L2` 独立黑盒验收（`LAYER_ACCEPTANCE.md §三`），通过即由人工打 `layer2-v1.0`。**
+- **→ [已完成] 多 AI 独立黑盒审计 + Round 1/2 修复 + `L2-10` 真机冒烟（`5m` 5.72s / `1h` 1.81s / `5m+_1h` 8.37s / 坏列 `rc=1`，`ASSETS_UNCHANGED=True`）+ 全量 `439 passed, 0 skipped` → 已打 `layer2-v1.0`（`29b3661`）。**
 
 ---
 
-### Stage 4：`strategy_search/` 多孤岛极简脚本与闭环
+### Stage 4a（当前）/ Stage 4b：`strategy_search/` 多孤岛极简脚本与闭环
+
+> **2027-01-02 拆分定稿**：**Stage 4a** 先完成手动 Web AI 闭环（`prompt.md` + `pack_web.py` + `unpack_web.py` + `strategy_search/README.md` + `tests/test_strategy_search.py`）：运行时现场无损压缩 54.5 KB `catalog.yaml` 为 ~6–7 KB 语法表（`--catalog compact|full|none`、`--feedback`、`--draft`）、临时文件落 `$env:TEMP\rei_web\`（不改 `.gitignore`）、行级哨兵协议（非围栏、非 JSON）、禁词表写在 `prompt.md` 由 `unpack_web.py` 运行时读取、孤儿安全 `next_iter = max(reports, trials) + 1`、`unpack_web` 预校验后以 `msvcrt` 锁代写事后归因 `notes.jsonl`（支持 `--overwrite-draft`/`--overwrite-strategy`）、仅打印不含禁词的 `Run-Train`/`Check-Feature` 安全单引号命令。**Stage 4b**（L3 封板前）：补 `run_gemini.py`（~100 行纯 stdlib `urllib.request`，key 走请求头 `x-goog-api-key` + mock 单测）。
 
 - **新建**：`prompt.md`（固定 Web AI 返回格式、禁词/CoW/PyYAML、`directions/<direction>/<run_id>/` 多孤岛约定、人工统一跑 `build-custom`）、`pack_web.py`（`--direction --run [--last] [--out]`）、`unpack_web.py`（`--direction --run --input`，策略写该 run `strategies/`、特征草稿写全局 `_drafts/`，拒穿越/盘符/保留名/symlink/junction，绝不执行 `.py`，禁含被禁词）、`run_gemini.py`（`--direction --run --iter [--model]`，env 读 key，单测 mock）、`README.md`。
 - **验收判据**：`INV-L3`（非法路径/保留名/symlink/junction 全拒、不执行 `.py`、合法写入幂等）；跨孤岛零串读（`pack_web.py --direction a --run r1` 不含 `b/r2` 报告）；缺 `catalog.yaml`/报告显式报错；三固定脚本零 `QUANT_CONFIG`/`config.yml`；在 scratch clone + 临时四目录跑通 `_drafts/` → `check-feature` → `build-custom` → `directions/demo/r1/strategies/` → `run-train` → `notes.jsonl` 闭环。
 
 ---
 
-### Stage 4.5（必做）：`scripts/oci_backup.py` + `scripts/canary/`
+### Stage 4.5（必做）：`scripts/oci_backup.py` + `scripts/canary/` + 日常 `.ps1` 短命令（`data`/`backtest`/`blind` 二次确认/`backup`/`check`）
 
 - **精确 4 项白名单**：`_drafts/`、`custom_features/`、`catalog.yaml`、`directions/`（`followlinks=False`，拒 symlink/junction/`.parquet`/`.duckdb`/`.duckdb.wal`，自动跳过 `*.lock`、`.gitkeep` 与 `__pycache__/`）；归档各 run `trials.jsonl` 前持同目录 `trials.jsonl.lock` 的短时 `msvcrt.locking` 排他锁；归档必含 POSIX `/` 相对路径 `manifest.sha256`；恢复必传 `--to <dir>`（非空拒覆除非 `--force`），按 `.partial` → `testzip()` → 验 `manifest.sha256` → 仅落盘 4 项白名单且默认不覆已有文件；`401/403` 快退；全输出经 `redact()` 脱敏（`objectstorage` 计数为 0）；`scripts/canary/` 放 1 条 canary 策略与参考 JSON（`1e-12` 相对容差）。
 
 ---
 
-### Stage 5：Windows CI + 可选 `profile_check.py` → `layer3-v1.0`
+### Stage 5：干净 Windows Py3.12 venv 校验（替代 GitHub Actions CI）+ 可选 `profile_check.py` → `layer3-v1.0`
 
 - **CI（`.github/workflows/ci.yml`，`runs-on: windows-latest`）**：干净 Windows Python 3.12 venv 按 `requirements.lock` 装运行时 → 装 dev 工具 → `pip check` + `ruff` + `mypy` + 卸载 `QUANT_CONFIG` 跑 `pytest -v -rsxX --junitxml=$env:TEMP\pytest.xml`（`if: always()`，`skipped=0`）。
 - **→ CI 全绿后执行 `§L3` 独立黑盒验收（`LAYER_ACCEPTANCE.md §四`），通过即由人工打 `layer3-v1.0`。**
@@ -259,6 +261,6 @@ strategy_search/catalog.yaml
 ## 四、正式搜索启动前 4 条硬卡点
 
 1. Windows Stage -1 四项探针完成（`requirements.lock` SHA-256 已登记、空 `EXCLUDE` 行为已实锤、`msvcrt.locking` 跨进程与开发者模式 symlink/junction 确认通过、正式 `raw_parquet\` 体检通过）；
-2. 21 品种 `build-base`（`L1-b` 基线 `G0`）跑通、`BASE_BUILD_ID`/`CUSTOM_BASE_BUILD_ID`/`BUILD_ID` 齐全、`warnings` 已人工确认并记录、D 盘剩余空间健康（预期 `~60–70 GiB`）；
-3. `layer1-v1.1`、`layer2-v1.0`、`layer3-v1.0`（含 OCI 4 项备份恢复 + canary 验活）全部封板；
-4. `windows-latest` CI（或等同干净 Windows venv）全绿通过 `pip check` + `ruff` + `mypy` + `pytest`（`skipped=0`），且 L1/L2 封板 tag 路径限定 diff 为空。
+2. **[已完成]** 21 品种 `build-base`（`L1-b` 基线 `G0`）跑通、`BASE_BUILD_ID=c0b3a6c56b8e` / `BUILD_ID=f40e3d1d808e`、D 盘剩余 **`355.51 GiB`**；
+3. `layer1-v1.1` ✅、`layer2-v1.0` ✅、`layer3-v1.0`（含 Stage 4a/4b + OCI 4 项备份恢复 + canary 验活）待封板；
+4. 干净 Windows Py3.12 venv（本机不跑 GitHub Actions CI）全绿通过 `pip check` + `ruff` + `mypy data_layer backtest_engine strategy_search` + `pytest`（`skipped=0`），且 L1/L2 封板 tag 路径限定 diff 为空。

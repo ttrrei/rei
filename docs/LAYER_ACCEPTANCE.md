@@ -9,7 +9,7 @@
 ## 一、封板模型与防无限修复铁律
 
 ### 1. 代码封板 ≠ 数据世代
-- **代码封板（`git tag`）**：新仓 `data_layer/` 最新封板 tag 为 **`layer1-v1.1`**（L2/L3 规划为 `layer2-v1.0` / `layer3-v1.0`，与契约文档版本 `v4.1.0` 各自独立）；封板后默认只读。
+- **代码封板（`git tag`）**：`data_layer/` 已封板至 **`layer1-v1.1`**（`4c7d568`，`G0` 已建），`backtest_engine/` 已封板至 **`layer2-v1.0`**（`29b3661`），L3 规划为 `layer3-v1.0`（与契约文档版本 `v4.1.0` 各自独立）；封板后默认只读。
 - **数据世代（外部产物）**：`BASE_BUILD_ID`、`CUSTOM_BASE_BUILD_ID`、`BUILD_ID`、`default_*.parquet`、`custom_*.parquet`、`catalog.yaml` 属外部产物。L3 新增特征后调用已封板 L1 的 `build-custom` 生成新 `BUILD_ID`（`BASE_BUILD_ID` 不变）属于正常使用。
 - **历史产物纪律**：已落盘的 `directions/<dir>/<run>/reports/*.yaml` 与 `trials.jsonl` 不可变、不重算、不跨 `build_id` 归一化。
 
@@ -61,7 +61,7 @@
 
 ---
 
-## 三、`§L2`：`backtest_engine/` 验收卡（→ `layer2-v1.0`）
+## 三、`§L2`：`backtest_engine/` 验收卡（已封板至 `layer2-v1.0`）
 
 > **喂料**：`INTERFACES.md §一、§二.1、§五、§六`、`DECISIONS.md §三、§五、§六`、本卡 `§一/§三`、`backtest_engine/`、`tests/test_backtest_engine.py`、`tests/test_boundaries.py`。
 
@@ -100,7 +100,7 @@
 | L3-3 | `[D-§四.1]` | `pack_web.py` 与 `run_gemini.py` | 按 `--direction --run` 隔离打包不串读；缺 `catalog.yaml`/报告与 mock API 错误均显式报错；零抽象层 |
 | L3-4 | `[D-§四]` | 端到端闭环（scratch clone） | 合成夹具跑通 `_drafts/` → `check-feature` → `build-custom` → `directions/demo/r1/strategies/` → `run-train` → `notes.jsonl` |
 | L3-5 | `[D-§一.6]`+`[I-§七.4]` | OCI 4 项备份恢复与 canary | 仅备份/恢复 `_drafts/`、`custom_features/`、`catalog.yaml`、`directions/`（自动跳过 `*.lock`、拒 `.parquet`/`.duckdb`/symlink/junction）；每个 `trials.jsonl` 归档前持 `trials.jsonl.lock`；含 POSIX `/` `manifest.sha256`；恢复必传 `--to <dir>`、`.partial` → `testzip()` → 校验 → 白名单落盘、live 4 项 sha256 不变；`401/403` 快退；零 `objectstorage`；`scripts/canary/` `1e-12` 相对容差验活 |
-| L3-6 | `[I-§七.3]` | Windows CI 全绿 | `windows-latest` 干净 Py3.12 venv 按 `requirements.lock` 安装 → `pip check` + `ruff` + `mypy` + 卸载 `QUANT_CONFIG` 跑 `pytest`（`skipped=0`，`if: always()`）；附 `requirements.lock` sha256 |
+| L3-6 | `[I-§七.3]` | 干净 Windows venv 全绿 | 新建干净 Windows Py3.12 venv（本机不跑 GitHub Actions CI）按 `requirements.lock` 安装 → `pip check` + `ruff` + `mypy data_layer backtest_engine strategy_search` + 卸载 `QUANT_CONFIG` 跑 `pytest`（`skipped=0`）；附 `requirements.lock` sha256 |
 
 ### 给独立审计 AI 的启动提示词（L3）
 ```text

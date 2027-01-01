@@ -2,7 +2,7 @@
 
 > **版本**：`v4.1.0`（2027-01-01，对齐封板 `layer1-v1.1` 实现细节 + 冻结 Layer 2 契约空白 `C02`/`C03`/`C06`）
 >
-> **状态**：正式封板（基于旧 Linux `v2.5.5` 与 TA-Lib 0.8.4 / DuckDB 2.0.1 / pandas 3.1.2 / pyarrow 27 / PyYAML 6.0.5 / mypy 2.5.0 实测结论迁移重写；`data_layer/` 已封板至 `layer1-v1.1`）
+> **状态**：正式封板（`data_layer/` 已封板至 `layer1-v1.1` 且 `G0` 就绪；`backtest_engine/` 已封板至 `layer2-v1.0`；2027-01-02 同步 Stage 4a/4b 与 Stage 5 实施口径）
 >
 > **核心结构**：单 Repo 三子目录（`data_layer/` + `backtest_engine/` + `strategy_search/`）+ 仓库外运行时隔离目录（单 OS 账号、纯 Windows 10/11、21 品种、64GB RAM / 175G 项目专用 D 盘空间）
 
@@ -135,7 +135,7 @@
 
 **职责**：采用类似**多孤岛进化计算**的隔离目录组织（`directions/<direction>/<run_id>/`），每个孤岛各自维护 `strategies/`、`reports/`、`trials.jsonl`、`notes.jsonl`，互不干扰、零锁竞争；`_drafts/`、`custom_features/`、`catalog.yaml` 保持全局共享。
 
-1. **三种极简接入方式（零抽象层、平铺脚本）**：Web AI `pack_web.py`/`unpack_web.py`、CLI 工具、独立 `run_gemini.py`。
+1. **三种极简接入方式（零抽象层、平铺脚本）**：Web AI `pack_web.py`/`unpack_web.py`（**Stage 4a** 优先：行级哨兵协议、运行时无损紧凑 catalog、临时交换落 `$env:TEMP\rei_web\`、`unpack_web` 预校验后以 `msvcrt` 锁代写事后归因 `notes.jsonl`）、独立 `run_gemini.py`（**Stage 4b**，纯 stdlib `urllib.request`，在 `layer3-v1.0` 封板前完成）、CLI 工具（模式 c 暂缓，无需专用胶水脚本）。
 2. **数据阅读与评估纪律**：直接读结构化 `report.yaml`/`trials.jsonl`/`catalog.yaml`；按 `by_symbol` 覆盖率、`trade_count`、`stop_hit_rate` 综合研判，禁单标的最大值或零交易补 0 等权平均。
 3. **追踪机制**：`direction` + `run_id` + `iter` + `directions`（多空启用列表）；事前假设由 Runner 写入本 run `trials.jsonl`，事后归因由 AI 单行追加本 run `notes.jsonl`。
 4. **严格边界**：核心 4 项资产全 `.gitignore` 走 OCI；严禁直连数据库、读 `config.yml`/Parquet/逐笔明细；`.py` 源码及注释严禁含 `blind` 或 `--dump-trades` 子串。
