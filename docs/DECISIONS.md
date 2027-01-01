@@ -122,7 +122,7 @@
 * 向量化信号 + 单函数整数时钟游标（`pd.DatetimeIndex(ts).as_unit("us").asi8`，禁对 `Series` 调 `.as_unit`；禁 `Order`/`Position`/`Account` 类、禁 Numba/Cython）。
 * 入口断言：`symbol` 非 `None`、`ts` 严格递增唯一、8 报价列正数有限且 `ask_open >= bid_open`、`ask_close >= bid_close` 及同侧 OHLC 合法、`entry_sig`/`exit_sig` 为 1D `bool`。
 * 多标的 × 多空独立两态机，成本锁定 **`spread_only`**；当根 close 确认信号 → 下一根开盘成交（`hold_bars = 1` 并立即判 SL/TP）；多头 `ask_open` 入、`bid_*` 出，空头 `bid_open` 入、`ask_*` 出；SL 滑点取 `min(bid_open, P_sl)` / `max(ask_open, P_sl)`，TP 固定 `P_tp`；退出当 bar 抑制重入（`reentry_signal_count` 统计所有触发退出且当根抑制重入的事件，含盘中 SL/TP、`exit_sig`、`max_hold_bars`；仅末根 `eod_close` 不计）。
-* **撮合事件优先级（`C03` 冻结）**：① 上根 close `exit_sig` 与下根 open 跳空穿 SL 同刻 → 按 open 成交，**记 `stop_loss`/`system_stop` 优先于 `exit_sig`**；② 盘中 SL 与 TP 同 bar 触发 → **SL 优先于 TP**；③ 末根 bar 同时达到 `max_hold_bars` → **优先记 `max_hold_bars`**（先于 `eod_close`）；④ 显式 `stop_loss_pct: 0.02` 记 `stop_loss`，完全省略止损默认 `0.02` 记 `system_stop`。
+* **撮合事件优先级（`C03` 冻结）**：① 上根 close `exit_sig` 与下根 open 跳空穿 SL 同刻 → 按 open 成交，**记 `stop_loss`/`system_stop` 优先于 `exit_sig`**；② 盘中 SL 与 TP 同 bar 触发 → **SL 优先于 TP**；③ 末根 bar 同时达到 `max_hold_bars` → **优先记 `max_hold_bars`**（先于 `eod_close`）；④ 显式 `stop_loss_pct: 0.02` 记 `stop_loss`，完全省略止损默认 `0.02` 记 `system_stop`。⑤ 开盘统一 4 步判定（无论是否存在 `exit_sig`，`SPEC-GAP-1A/2B/3B`）：跳空穿 SL → 跳空穿 TP（固定 `P_tp` 记 `take_profit`）→ `pending_exit_sig`（记 `exit_sig`），以上开盘离场均**不加 `hold_bars`**；均未触发才 `hold_bars += 1` 进入盘中 SL→TP→收盘判定。
 * `exit_ts` 语义：开盘平仓（`exit_sig`）与盘中触发（SL/TP）记开盘 `ts`；收盘平仓（`max_hold_bars`/`eod_close`）记 `ts + timeframe`。
 
 ### 3. 评估输出、精确公式（`C02` 冻结）与 Runner 崩溃恢复（`C06` 冻结）

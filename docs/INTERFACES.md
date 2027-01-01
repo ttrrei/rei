@@ -216,7 +216,7 @@ custom:
   - `--strategy` 按 `directions/<direction>/<run_id>/strategies/<filename.yaml>` 定位；`--out-report` 与 `--dump-trades`（stdlib `csv`，固定 9 列）锁死在 `blind_reports_dir` 内（均做 symlink/junction/`is_relative_to` 校验）。
 
 ### 3. 撮合前置断言与游标契约
-- 单连接只读 UTC；前置报价/单调/1D `bool` 断言；`pd.DatetimeIndex(ts).as_unit("us").asi8` 去装箱；`assert not (exited and pending_entry)`；统计 `np.all(np.isfinite(r))`、`-0.0 -> 0.0`、未舍入比较、`sum(exit_reasons) == trade_count`；YAML 落盘前递归转原生标量、非有限转 `None`、断言无 `.nan`/`.inf`/`!!python/`。
+- 单连接只读 UTC；前置报价/单调/1D `bool` 断言；`pd.DatetimeIndex(ts).as_unit("us").asi8` 去装箱；`assert not (exited and pending_entry)`；统计 `np.all(np.isfinite(r))`、`-0.0 -> 0.0`、未舍入比较、`sum(exit_reasons) == trade_count`；YAML 落盘前递归转原生标量、非有限转 `None`、孤立代理项转安全 UTF-8，并以 `yaml.safe_load` 往返核对无非有限 float 与非原生标签（不在裸文本搜 `.nan`/`!!python/` 以免误伤字符串）；`matcher.py` 持仓跨 bar 开盘统一 4 步判定（跳空 SL → 跳空 TP → `pending_exit_sig` → 否则 `hold_bars += 1` 进盘中）。
 
 ### 4. `report.yaml` Schema（`run-train` 与 `run-blind` 同构）
 
