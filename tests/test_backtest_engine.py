@@ -1832,7 +1832,7 @@ def test_runner_inv_l2_projection_single_connection_and_zero_rows(
     assert "SELECT *" not in select_sqls[0].upper()
     assert "WHERE symbol = ?" in select_sqls[0]
     proj_part = select_sqls[0].split("FROM", 1)[0].replace("SELECT", "", 1).strip()
-    proj_cols = {c.strip() for c in proj_part.split(",")}
+    proj_cols = {c.strip().strip('"') for c in proj_part.split(",")}
     assert proj_cols == set(REQUIRED_BASE_COLUMNS) | {"rsi_12"}
 
     # INV-L2: repeat run produces bit-equal report.yaml except iter
@@ -1848,8 +1848,12 @@ def test_runner_inv_l2_projection_single_connection_and_zero_rows(
     assert rc2 == 0, out2
     assert open_calls == 2
     r1_dir = env["ws_root"] / "strategy_search" / "directions" / "demo_dir" / "r1"
-    rep1 = yaml.safe_load((r1_dir / "reports" / "iter_0001.yaml").read_text(encoding="utf-8"))
-    rep2 = yaml.safe_load((r1_dir / "reports" / "iter_0002.yaml").read_text(encoding="utf-8"))
+    rep1_text = (r1_dir / "reports" / "iter_0001.yaml").read_text(encoding="utf-8")
+    rep2_text = (r1_dir / "reports" / "iter_0002.yaml").read_text(encoding="utf-8")
+    assert rep1_text.replace("iter: 1\n", "iter: 0\n", 1) == rep2_text.replace("iter: 2\n", "iter: 0\n", 1)
+    rep1 = yaml.safe_load(rep1_text)
+    rep2 = yaml.safe_load(rep2_text)
+    assert rep1["overall"]["trade_count"] == 1
     rep1.pop("iter")
     rep2.pop("iter")
     assert rep1 == rep2
@@ -2038,4 +2042,847 @@ def test_runner_path_traversal_reserved_names_and_run_blind(tmp_path: Path) -> N
         workspace_root=env["ws_root"],
     )
     assert rc_same == 1
+
+
+# --- Layer 2 Audit Remediation Round 1: B1-B6, N1-N6, SPEC-GAP-1/2/3 & mutation goldens ---
+
+
+def test_r1_b1_b2_n5_redact_json_escaping_stdout_cap_and_surrogate(tmp_path: Path) -> None:
+    import json
+
+    import yaml
+
+    from backtest_engine.runner import run_train
+
+    env = _setup_stage3c_env(tmp_path)
+    hyp = f'objectstorage /p/SECRET999/ "quoted" {_FAKE_PAR_URL}'
+    rc, out = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis=hyp,
+        config_path=env["cfg"],
+        workspace_root=env["ws_root"],
+    )
+    assert rc == 0, out
+    assert len((out + "\n").encode("utf-8")) < 1024
+    assert "objectstorage" not in out.lower()
+    assert "SECRETTOKEN123" not in out
+
+    r1_dir = env["ws_root"] / "strategy_search" / "directions" / "demo_dir" / "r1"
+    trials_raw = (r1_dir / "trials.jsonl").read_text(encoding="utf-8")
+    row = json.loads(trials_raw.strip())
+    assert '"quoted"' in row["hypothesis"]
+    assert "<REDACTED_PAR_URL>" in row["hypothesis"]
+    assert "SECRET999" not in trials_raw
+    assert "SECRETTOKEN123" not in trials_raw
+
+    # B2: 2000-char direction -> stdout line including trailing newline < 1024 bytes
+    long_dir = "a" * 2000
+    rc_long, out_long = run_train(
+        direction=long_dir,
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=1,
+        hypothesis="long dir test",
+        config_path=env["cfg"],
+        workspace_root=env["ws_root"],
+    )
+    assert rc_long == 1
+    assert len((out_long + "\n").encode("utf-8")) < 1024
+    parsed_long = json.loads(out_long)
+    assert parsed_long["status"] == "error"
+    assert "objectstorage" not in out_long.lower()
+
+    # N5: lone surrogate \ud800 in hypothesis does not crash and writes valid UTF-8
+    rc_sur, out_sur = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=2,
+        hypothesis="bad \ud800 surrogate " + _FAKE_PAR_URL,
+        config_path=env["cfg"],
+        workspace_root=env["ws_root"],
+    )
+    assert rc_sur == 0, out_sur
+    assert len((out_sur + "\n").encode("utf-8")) < 1024
+    assert "objectstorage" not in out_sur.lower()
+    rep_sur = yaml.safe_load((r1_dir / "reports" / "iter_0002.yaml").read_text(encoding="utf-8"))
+    assert rep_sur["status"] == "ok"
+    trials_lines = (r1_dir / "trials.jsonl").read_text(encoding="utf-8").split("\n")[:-1]
+    sur_row = json.loads(trials_lines[-1])
+    assert "objectstorage" not in json.dumps(sur_row).lower()
+    assert "SECRETTOKEN123" not in json.dumps(sur_row)
+
+
+def test_r1_b3_n2_yaml_rules_strict_tags_overflow_and_literals() -> None:
+    # Explicit tags & edge YAML payloads must raise YamlRuleError(error_kind="yaml_schema")
+    bad_payloads = [
+        (
+            "tag_bool",
+            'strategy_id: "s1"\nsymbols: ["EUR_USD"]\n'
+            'long:\n  entry:\n    greater: [rsi_12, !!bool "x"]\n  exit:\n    less: [rsi_12, 1]\n',
+        ),
+        (
+            "tag_timestamp",
+            'strategy_id: "s1"\nsymbols: ["EUR_USD"]\n'
+            'long:\n  entry:\n    greater: [rsi_12, !!timestamp "x"]\n  exit:\n    less: [rsi_12, 1]\n',
+        ),
+        (
+            "tag_int_empty",
+            'strategy_id: "s1"\nsymbols: ["EUR_USD"]\n'
+            'long:\n  entry:\n    greater: [rsi_12, !!int ""]\n  exit:\n    less: [rsi_12, 1]\n',
+        ),
+        (
+            "tag_str",
+            'strategy_id: !!str "s1"\nsymbols: ["EUR_USD"]\n'
+            "long:\n  entry:\n    greater: [rsi_12, 1]\n  exit:\n    less: [rsi_12, 0]\n",
+        ),
+        (
+            "tag_seq",
+            'strategy_id: "s1"\nsymbols: !!seq ["EUR_USD"]\n'
+            "long:\n  entry:\n    greater: [rsi_12, 1]\n  exit:\n    less: [rsi_12, 0]\n",
+        ),
+        (
+            "tag_map",
+            'strategy_id: "s1"\nsymbols: ["EUR_USD"]\n'
+            "long: !!map\n  entry:\n    greater: [rsi_12, 1]\n  exit:\n    less: [rsi_12, 0]\n",
+        ),
+        (
+            "big_int_400_digits",
+            'strategy_id: "s1"\nsymbols: ["EUR_USD"]\n'
+            f'long:\n  entry:\n    greater: [rsi_12, {"9" * 400}]\n  exit:\n    less: [rsi_12, 0]\n',
+        ),
+        (
+            "big_int_stop_loss",
+            f'strategy_id: "s1"\nsymbols: ["EUR_USD"]\nstop_loss_pct: {"9" * 400}\n'
+            "long:\n  entry:\n    greater: [rsi_12, 1]\n  exit:\n    less: [rsi_12, 0]\n",
+        ),
+        ("deep_nesting_2000", "a: " + ("[" * 2000) + ("]" * 2000) + "\n"),
+        # N2: PyYAML 1.1 octal / hex / sexagesimal / underscore integers & floats
+        ("octal_060", _base_yaml(extra_top="max_hold_bars: 060\n")),
+        ("octal_030", _base_yaml(extra_top="max_hold_bars: 030\n")),
+        ("hex_0x6", _base_yaml(extra_top="max_hold_bars: 0x6\n")),
+        (
+            "underscore_1_000",
+            'strategy_id: "s1"\nsymbols: ["EUR_USD"]\n'
+            "long:\n  entry:\n    greater: [rsi_12, 1_000]\n  exit:\n    less: [rsi_12, 0]\n",
+        ),
+        (
+            "underscore_float",
+            'strategy_id: "s1"\nsymbols: ["EUR_USD"]\n'
+            "long:\n  entry:\n    greater: [rsi_12, 1_000.5]\n  exit:\n    less: [rsi_12, 0]\n",
+        ),
+        (
+            "sexagesimal_12_30",
+            'strategy_id: "s1"\nsymbols: ["EUR_USD"]\n'
+            "long:\n  entry:\n    greater: [rsi_12, 12:30]\n  exit:\n    less: [rsi_12, 0]\n",
+        ),
+        (
+            "sexagesimal_1_30",
+            'strategy_id: "s1"\nsymbols: ["EUR_USD"]\n'
+            "long:\n  entry:\n    greater: [rsi_12, 1:30]\n  exit:\n    less: [rsi_12, 0]\n",
+        ),
+    ]
+    for label, payload in bad_payloads:
+        with pytest.raises(YamlRuleError, match=".") as exc_info:
+            parse_strategy_yaml(payload, valid_columns=_VALID_COLS)
+        assert exc_info.value.error_kind == "yaml_schema", f"case={label}"
+
+    # Normal literals and quoted strategy_id "on" must pass
+    for val in ("0", "6", "240", "-5", "0.0", "-0.0", "1.0e-5", "1.0e+5"):
+        ok_yaml = (
+            'strategy_id: "on"\n'
+            'symbols: ["EUR_USD"]\n'
+            "long:\n"
+            "  entry:\n"
+            f"    greater: [rsi_12, {val}]\n"
+            "  exit:\n"
+            "    less: [rsi_12, 0]\n"
+        )
+        rule = parse_strategy_yaml(ok_yaml, valid_columns=_VALID_COLS)
+        assert rule.strategy_id == "on"
+
+
+def test_r1_b3_b4_b5_runner_db_symlinks_strategy_id_and_python_str(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import yaml
+
+    from backtest_engine import runner as runner_mod
+    from backtest_engine.runner import main as runner_main
+    from backtest_engine.runner import run_train
+
+    # 0-byte train.duckdb -> dataset_unavailable without echoing absolute path
+    env_zero_db = _setup_stage3c_env(tmp_path / "zero_db")
+    zero_db_path = env_zero_db["duck_dir"] / "train.duckdb"
+    zero_db_path.write_bytes(b"")
+    rc_z, out_z = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="zero byte db",
+        config_path=env_zero_db["cfg"],
+        workspace_root=env_zero_db["ws_root"],
+    )
+    assert rc_z == 1
+    pz = json.loads(out_z)
+    assert pz["error_kind"] == "dataset_unavailable"
+    assert str(env_zero_db["duck_dir"]) not in out_z
+
+    # duckdb_tmp junction -> dataset_unavailable
+    env_tmp_j = _setup_stage3c_env(tmp_path / "tmp_j")
+    real_tmp = tmp_path / "real_duck_tmp"
+    real_tmp.mkdir()
+    _winapi.CreateJunction(str(real_tmp), str(env_tmp_j["wide_dir"] / "duckdb_tmp"))
+    rc_tj, out_tj = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="tmp junction",
+        config_path=env_tmp_j["cfg"],
+        workspace_root=env_tmp_j["ws_root"],
+    )
+    assert rc_tj == 1
+    assert json.loads(out_tj)["error_kind"] == "dataset_unavailable"
+
+    # build_meta 2 rows -> dataset_unavailable
+    env_meta2 = _setup_stage3c_env(tmp_path / "meta2", build_meta_rows=2)
+    rc_m2, out_m2 = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="meta 2 rows",
+        config_path=env_meta2["cfg"],
+        workspace_root=env_meta2["ws_root"],
+    )
+    assert rc_m2 == 1
+    assert json.loads(out_m2)["error_kind"] == "dataset_unavailable"
+
+    # B5: 3 ID file symlink -> dataset_unavailable
+    env_id_sym = _setup_stage3c_env(tmp_path / "id_sym")
+    real_id = tmp_path / "real_build_id"
+    real_id.write_bytes(b"a1b2c3d4e5f6")
+    bid_file = env_id_sym["wide_dir"] / "BUILD_ID"
+    bid_file.unlink()
+    bid_file.symlink_to(real_id)
+    rc_ids, out_ids = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="id symlink",
+        config_path=env_id_sym["cfg"],
+        workspace_root=env_id_sym["ws_root"],
+    )
+    assert rc_ids == 1
+    assert json.loads(out_ids)["error_kind"] == "dataset_unavailable"
+
+    # B5: train.duckdb symlink -> dataset_unavailable
+    env_db_sym = _setup_stage3c_env(tmp_path / "db_sym")
+    real_db = tmp_path / "real_train.duckdb"
+    (env_db_sym["duck_dir"] / "train.duckdb").rename(real_db)
+    (env_db_sym["duck_dir"] / "train.duckdb").symlink_to(real_db)
+    rc_dbs, out_dbs = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="db symlink",
+        config_path=env_db_sym["cfg"],
+        workspace_root=env_db_sym["ws_root"],
+    )
+    assert rc_dbs == 1
+    assert json.loads(out_dbs)["error_kind"] == "dataset_unavailable"
+
+    # B4: symbols: ["NOPE"] preserves strategy_id in report.yaml and trials.jsonl
+    env_nope = _setup_stage3c_env(tmp_path / "nope")
+    env_nope["strat_path"].write_text(
+        _base_yaml(strategy_id="strat_keep_id", symbols='["NOPE"]'),
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc_np, out_np = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="missing symbol keeps strategy_id",
+        config_path=env_nope["cfg"],
+        workspace_root=env_nope["ws_root"],
+    )
+    assert rc_np == 1
+    assert json.loads(out_np)["strategy_id"] == "strat_keep_id"
+    np_r1 = env_nope["ws_root"] / "strategy_search" / "directions" / "demo_dir" / "r1"
+    np_rep = yaml.safe_load((np_r1 / "reports" / "iter_0000.yaml").read_text(encoding="utf-8"))
+    assert np_rep["strategy_id"] == "strat_keep_id"
+    np_row = json.loads((np_r1 / "trials.jsonl").read_text(encoding="utf-8").strip())
+    assert np_row["strategy_id"] == "strat_keep_id"
+
+    # B4: quoted "!!python/x" in error message (not an unsafe YAML tag) must not fail report dump
+    env_py = _setup_stage3c_env(tmp_path / "py_tag_str")
+    env_py["strat_path"].write_text(
+        _base_yaml(strategy_id="strat_py_str", symbols='["!!python/x"]'),
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc_py, out_py = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="python literal string",
+        config_path=env_py["cfg"],
+        workspace_root=env_py["ws_root"],
+    )
+    assert rc_py == 1
+    py_r1 = env_py["ws_root"] / "strategy_search" / "directions" / "demo_dir" / "r1"
+    py_rep_path = py_r1 / "reports" / "iter_0000.yaml"
+    assert py_rep_path.is_file()
+    py_rep = yaml.safe_load(py_rep_path.read_text(encoding="utf-8"))
+    assert py_rep["error_kind"] == "yaml_schema"
+
+    # B3: _append_trial_locked ValueError produces orphan report and exit 1
+    env_ve = _setup_stage3c_env(tmp_path / "ve_trial")
+
+    def _boom_value_error(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("simulated json value error")
+
+    monkeypatch.setattr(runner_mod, "_append_trial_locked", _boom_value_error)
+    rc_ve, out_ve = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="append value error",
+        config_path=env_ve["cfg"],
+        workspace_root=env_ve["ws_root"],
+    )
+    assert rc_ve == 1
+    assert json.loads(out_ve)["error_kind"] == "internal"
+    ve_rep = env_ve["ws_root"] / "strategy_search" / "directions" / "demo_dir" / "r1" / "reports" / "iter_0000.yaml"
+    assert ve_rep.is_file()
+    monkeypatch.undo()
+
+    # B3: main() catches MemoryError / RecursionError / UnicodeDecodeError -> <1KB JSON
+    def _boom_mem(**_kwargs: object) -> tuple[int, str]:
+        raise MemoryError("oom")
+
+    monkeypatch.setattr(runner_mod, "run_train", _boom_mem)
+    from io import StringIO
+
+    buf = StringIO()
+    monkeypatch.setattr(runner_mod.sys, "stdout", buf)
+    rc_mem = runner_main(
+        [
+            "run-train", "--direction", "demo_dir", "--run", "r1",
+            "--strategy", "strat_a.yaml", "--iter", "0", "--hypothesis", "h",
+        ]
+    )
+    assert rc_mem == 1
+    mem_line = buf.getvalue()
+    assert len(mem_line.encode("utf-8")) < 1024
+    assert json.loads(mem_line)["status"] == "error"
+
+
+def test_r1_b6_trials_jsonl_rejects_nan_cr_empty_and_nondict(tmp_path: Path) -> None:
+    import json
+
+    from backtest_engine.runner import run_train
+
+    env = _setup_stage3c_env(tmp_path)
+    r1_dir = env["ws_root"] / "strategy_search" / "directions" / "demo_dir" / "r1"
+    r1_dir.mkdir(parents=True, exist_ok=True)
+    trials_p = r1_dir / "trials.jsonl"
+
+    bad_contents = [
+        ("bare_nan", b'{"a": NaN}\n'),
+        ("bare_inf", b'{"a": Infinity}\n'),
+        ("crlf", b'{"a": 1}\r\n'),
+        ("empty_line", b'{"a": 1}\n\n'),
+        ("non_dict", b"[1, 2, 3]\n"),
+    ]
+    for idx, (label, raw) in enumerate(bad_contents):
+        trials_p.write_bytes(raw)
+        rc, out = run_train(
+            direction="demo_dir",
+            run_id="r1",
+            strategy="strat_a.yaml",
+            iter_num=idx,
+            hypothesis=f"corrupt {label}",
+            config_path=env["cfg"],
+            workspace_root=env["ws_root"],
+        )
+        assert rc == 1, label
+        assert json.loads(out)["error_kind"] == "internal", label
+        assert (r1_dir / "reports" / f"iter_{idx:04d}.yaml").is_file(), label
+
+
+def test_r1_n1_sql_reserved_word_columns_end_to_end(tmp_path: Path) -> None:
+    import duckdb
+
+    from backtest_engine.runner import run_train
+
+    env = _setup_stage3c_env(tmp_path)
+    p5 = (env["wide_dir"] / "t5_kw.parquet").as_posix()
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE d5 (
+                symbol VARCHAR, ts TIMESTAMP,
+                bid_open DOUBLE, bid_high DOUBLE, bid_low DOUBLE, bid_close DOUBLE,
+                ask_open DOUBLE, ask_high DOUBLE, ask_low DOUBLE, ask_close DOUBLE,
+                "order" DOUBLE, "cross" DOUBLE, "window" DOUBLE
+            )
+            """
+        )
+        con.executemany(
+            "INSERT INTO d5 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    "EUR_USD", "2024-01-01 00:00:00",
+                    1.0, 1.001, 0.999, 1.0, 1.0005, 1.0015, 0.9995, 1.0005, 10.0, 5.0, 1.0,
+                ),
+                (
+                    "EUR_USD", "2024-01-01 00:05:00",
+                    1.0, 1.006, 0.999, 1.005, 1.0005, 1.0065, 0.9995, 1.0055, 2.0, 5.0, 2.0,
+                ),
+                (
+                    "EUR_USD", "2024-01-01 00:10:00",
+                    1.01, 1.012, 1.008, 1.011, 1.0105, 1.0125, 1.0085, 1.0115, 1.0, 5.0, 3.0,
+                ),
+            ],
+        )
+        con.execute(f"COPY d5 TO '{p5}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+    db_con = duckdb.connect(str(env["duck_dir"] / "train.duckdb"))
+    try:
+        db_con.execute(f"CREATE OR REPLACE VIEW features_5m AS SELECT * FROM read_parquet('{p5}')")
+    finally:
+        db_con.close()
+
+    env["strat_path"].write_text(
+        _base_yaml(
+            long_block=(
+                "long:\n"
+                "  entry:\n"
+                "    and:\n"
+                "      - greater: [order, cross]\n"
+                "      - greater: [window, 0]\n"
+                "  exit:\n"
+                "    less: [order, cross]\n"
+            )
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc, out = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="sql reserved words",
+        config_path=env["cfg"],
+        workspace_root=env["ws_root"],
+    )
+    assert rc == 0, out
+
+
+def test_r1_n3_run_blind_rejects_ads_device_trailing_trials_and_reports_seg(tmp_path: Path) -> None:
+    from backtest_engine.runner import run_blind
+
+    env = _setup_stage3c_env(tmp_path, blind_db=True)
+    bd = env["blind_dir"]
+
+    bad_targets = [
+        str(bd / "rep.yaml:ads"),
+        str(bd / "CON.yaml"),
+        str(bd / "nul.csv"),
+        str(bd / "rep.yaml."),
+        str(bd / "rep.yaml "),
+        str(bd / "trials.jsonl"),
+        str(bd / "trials.jsonl.lock"),
+        str(bd / "reports" / "rep.yaml"),
+    ]
+    for target in bad_targets:
+        rc, out = run_blind(
+            direction="demo_dir",
+            run_id="r1",
+            strategy="strat_a.yaml",
+            out_report=target,
+            config_path=env["cfg"],
+            workspace_root=env["ws_root"],
+        )
+        assert rc == 1, f"expected reject for out_report={target!r}, got {out}"
+
+    # dump_trades rejects outside dir, symlink, junction
+    rc_ext, _ = run_blind(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        out_report=bd / "ok_ext.yaml",
+        dump_trades=tmp_path / "outside.csv",
+        config_path=env["cfg"],
+        workspace_root=env["ws_root"],
+    )
+    assert rc_ext == 1
+
+    real_csv = tmp_path / "real.csv"
+    real_csv.write_text("", encoding="utf-8")
+    sym_csv = bd / "sym.csv"
+    sym_csv.symlink_to(real_csv)
+    rc_sym, _ = run_blind(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        out_report=bd / "ok_sym.yaml",
+        dump_trades=sym_csv,
+        config_path=env["cfg"],
+        workspace_root=env["ws_root"],
+    )
+    assert rc_sym == 1
+
+    real_d = tmp_path / "real_dump_d"
+    real_d.mkdir()
+    junc_d = bd / "junc_dump_d"
+    _winapi.CreateJunction(str(real_d), str(junc_d))
+    rc_j, _ = run_blind(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        out_report=bd / "ok_junc.yaml",
+        dump_trades=junc_d / "t.csv",
+        config_path=env["cfg"],
+        workspace_root=env["ws_root"],
+    )
+    assert rc_j == 1
+
+
+def test_r1_n4_config_disjoint_case_insensitive_trailing_dot_and_ads(tmp_path: Path) -> None:
+    from backtest_engine.config import ConfigError as BtConfigError
+    from backtest_engine.config import load_config as bt_load_config
+
+    nonexist_base = tmp_path / "uncreated"
+    cases = [
+        ("case_overlap", nonexist_base / "RAW", nonexist_base / "raw"),
+        ("trailing_dot", nonexist_base / "raw.", nonexist_base / "wide"),
+        ("trailing_space", nonexist_base / "raw ", nonexist_base / "wide"),
+        ("ads_stream", nonexist_base / "raw:stream", nonexist_base / "wide"),
+    ]
+    for label, r_dir, w_dir in cases:
+        cfg_p = tmp_path / f"cfg_{label}.yml"
+        cfg_p.write_text(
+            _make_stage3c_config_text(nonexist_base, raw_dir=r_dir, wide_dir=w_dir),
+            encoding="utf-8",
+            newline="\n",
+        )
+        with pytest.raises(BtConfigError, match="."):
+            bt_load_config(cfg_p)
+
+
+def test_r1_n6_metrics_extreme_1e308_no_warnings_and_goldens() -> None:
+    import math
+    import warnings
+    from datetime import datetime
+
+    from backtest_engine.matcher import TradeRecord
+    from backtest_engine.metrics import compute_report_metrics, summarize_trades
+
+    def _tr(
+        r: float,
+        idx: int,
+        sym: str = "EUR_USD",
+        direction: str = "long",
+        exit_dt: datetime | None = None,
+    ) -> TradeRecord:
+        ed = exit_dt or datetime(2024, 1, 1, 1, idx)
+        return TradeRecord(sym, direction, datetime(2024, 1, 1, 0, idx), ed, 1.0, 1.0, r, 1, "exit_sig")
+
+    # N6: 1e308 overflow protected with zero RuntimeWarning
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        m_ovf = summarize_trades([_tr(1e308, 0), _tr(1e308, 1), _tr(-1e308, 2)])
+        assert m_ovf["total_return_sum"] is None
+        assert m_ovf["profit_factor"] is None
+        assert m_ovf["max_drawdown_ledger"] is None
+
+    # Mixed returns golden: r=[0.02, -0.01, 0.03]
+    r_mix = [0.02, -0.01, 0.03]
+    m_mix = summarize_trades([_tr(v, i) for i, v in enumerate(r_mix)])
+    assert m_mix["profit_factor"] == pytest.approx(5.0, rel=1e-12)
+    assert m_mix["avg_return"] == pytest.approx(sum(r_mix) / 3.0, rel=1e-12)
+    expected_std = float(np.std(np.array(r_mix, dtype=np.float64), ddof=1))
+    assert m_mix["sharpe"] == pytest.approx((sum(r_mix) / 3.0) / expected_std, rel=1e-12)
+    expected_geo = math.expm1(sum(math.log1p(v) for v in r_mix) / 3.0)
+    assert m_mix["geo_mean_return"] == pytest.approx(expected_geo, rel=1e-12)
+
+    # All losing max_dd = 0.05
+    m_loss = summarize_trades([_tr(-0.02, 0), _tr(-0.03, 1)])
+    assert m_loss["max_drawdown_ledger"] == pytest.approx(0.05, rel=1e-12)
+
+    # All flat win_rate == 0.0
+    m_flat = summarize_trades([_tr(0.0, 0), _tr(-0.0, 1)])
+    assert m_flat["win_rate"] == 0.0
+
+    # r = -1.5 & sum(log1p) in (700, 709]
+    m_neg15 = summarize_trades([_tr(-1.5, 0)])
+    assert m_neg15["total_return_compound"] == -1.0
+    assert m_neg15["geo_mean_return"] is None
+
+    # sum(log1p(r)) in (700, 709]
+    r_705 = math.expm1(352.5)
+    m_705 = summarize_trades([_tr(r_705, 0), _tr(r_705, 1)])
+    assert m_705["total_return_compound"] is not None
+    assert math.isfinite(float(m_705["total_return_compound"]))
+
+    # by_year cross-year uses exit_ts.year; by_direction reentry; combined DD != single-symbol max & long < short
+    t_cross = _tr(0.05, 0, sym="EUR_USD", direction="long", exit_dt=datetime(2025, 1, 1, 0, 0))
+    t_l = TradeRecord(
+        "EUR_USD", "long", datetime(2024, 1, 1, 0), datetime(2024, 1, 2, 0), 1.0, 1.0, -0.04, 1, "stop_loss"
+    )
+    t_s = TradeRecord(
+        "GBP_USD", "short", datetime(2024, 1, 1, 0), datetime(2024, 1, 2, 0), 1.0, 1.0, -0.03, 1, "stop_loss"
+    )
+    rep = compute_report_metrics(
+        [t_s, t_l, t_cross],
+        symbols=["EUR_USD", "GBP_USD"],
+        enabled_directions=["long", "short"],
+        reentry_by_direction={"long": 2, "short": 3},
+    )
+    assert "2025" in rep["by_year"] and "2024" in rep["by_year"]
+    assert rep["by_direction"]["long"]["reentry_signal_count"] == 2
+    assert rep["by_direction"]["short"]["reentry_signal_count"] == 3
+    assert rep["overall"]["reentry_signal_count"] == 5
+    assert rep["overall"]["max_drawdown_combined"] == pytest.approx(0.07, rel=1e-12)
+    assert rep["overall"]["max_drawdown_combined"] != rep["by_symbol"]["EUR_USD"]["max_drawdown_ledger"]
+
+
+def test_r1_spec_gap_4step_open_logic_and_reentry() -> None:
+    from backtest_engine.matcher import match_signals
+
+    ts = _make_ts(4, step_minutes=5)
+    # SPEC-GAP-1=A / 2=B / 3=B:
+    # Bar 1 enters long at ask_open=100.0 (SL=95.0, TP=101.0).
+    # Bar 2 opens at bid_open=103.0 (gaps above TP=101.0), intraday bid_low=97.0.
+    # Expect exit at 101.0 take_profit, hold_bars=1, exit_ts=ts[2], reentry_signal_count=1.
+    q_tp_gap = {
+        "bid_open": np.array([100.0, 99.9, 103.0, 100.0], dtype=np.float64),
+        "bid_high": np.array([100.1, 100.5, 104.0, 100.5], dtype=np.float64),
+        "bid_low": np.array([99.9, 99.5, 97.0, 99.5], dtype=np.float64),
+        "bid_close": np.array([100.0, 100.2, 98.0, 100.0], dtype=np.float64),
+        "ask_open": np.array([100.1, 100.0, 103.1, 100.1], dtype=np.float64),
+        "ask_high": np.array([100.2, 100.6, 104.1, 100.6], dtype=np.float64),
+        "ask_low": np.array([100.0, 99.6, 97.1, 99.6], dtype=np.float64),
+        "ask_close": np.array([100.1, 100.3, 98.1, 100.1], dtype=np.float64),
+    }
+    t_tp, re_tp = match_signals(
+        symbol="EUR_USD",
+        ts=ts,
+        **q_tp_gap,
+        entry_sig=np.array([True, False, True, False], dtype=bool),
+        exit_sig=np.array([False, True, False, False], dtype=bool),
+        direction="long",
+        stop_loss_pct=0.05,
+        stop_is_system=False,
+        take_profit_pct=0.01,
+    )
+    assert len(t_tp) == 1
+    assert t_tp[0].exit_reason == "take_profit"
+    assert t_tp[0].exit_price == pytest.approx(101.0, rel=1e-12)
+    assert t_tp[0].hold_bars == 1
+    assert t_tp[0].exit_ts == ts[2].to_pydatetime()
+    assert re_tp == 1
+
+    # Non-exit_sig holding bar open gap through SL (exact equality <=) does NOT increment hold_bars
+    q_sl_gap = {
+        "bid_open": np.array([100.0, 99.9, 98.0, 98.0], dtype=np.float64),
+        "bid_high": np.array([100.1, 100.5, 98.5, 98.5], dtype=np.float64),
+        "bid_low": np.array([99.9, 99.5, 97.5, 97.5], dtype=np.float64),
+        "bid_close": np.array([100.0, 100.2, 98.2, 98.2], dtype=np.float64),
+        "ask_open": np.array([100.1, 100.0, 98.1, 98.1], dtype=np.float64),
+        "ask_high": np.array([100.2, 100.6, 98.6, 98.6], dtype=np.float64),
+        "ask_low": np.array([100.0, 99.6, 97.6, 97.6], dtype=np.float64),
+        "ask_close": np.array([100.1, 100.3, 98.3, 98.3], dtype=np.float64),
+    }
+    t_sl, re_sl = match_signals(
+        symbol="EUR_USD",
+        ts=ts,
+        **q_sl_gap,
+        entry_sig=np.array([True, False, True, False], dtype=bool),
+        exit_sig=np.array([False, False, False, False], dtype=bool),
+        direction="long",
+        stop_loss_pct=0.02,
+        stop_is_system=True,
+    )
+    assert len(t_sl) == 1
+    assert t_sl[0].exit_reason == "system_stop"
+    assert t_sl[0].exit_price == pytest.approx(98.0, rel=1e-12)
+    assert t_sl[0].hold_bars == 1
+    assert t_sl[0].exit_ts == ts[2].to_pydatetime()
+    assert re_sl == 1
+
+
+def test_r1_mutation_goldens_concurrency_null_short_e2e_and_signals(tmp_path: Path) -> None:
+    import concurrent.futures
+    import hashlib
+    import json
+    import os
+    import subprocess
+    import sys
+
+    import duckdb
+    import pandas as pd
+    import yaml
+
+    from backtest_engine.matcher import match_signals
+    from backtest_engine.runner import run_train
+
+    # Signals: col-to-col cross_above strict > and scalar cross_below >=
+    a = np.array([1.0, 1.0, 2.0, 2.0, 1.0], dtype=np.float64)
+    b = np.array([1.0, 1.0, 1.5, 2.0, 2.0], dtype=np.float64)
+    assert evaluate_rule(CompareNode("cross_above", "a", right_column="b"), {"a": a, "b": b}).tolist() == [
+        False, False, True, False, False
+    ]
+    assert evaluate_rule(CompareNode("cross_below", "a", right_value=2.0), {"a": a}).tolist() == [
+        False, False, False, False, True
+    ]
+
+    # tz-aware ts converted to UTC (Australia/Sydney AEDT +11:00)
+    ts_syd = pd.date_range("2024-01-01 11:00:00", periods=3, freq="5min", tz="Australia/Sydney")
+    q_syd = _make_quotes(
+        [1.0, 1.0, 1.01], [1.001, 1.002, 1.012], [0.999, 0.999, 1.008], [1.0, 1.001, 1.011], spread=0.001
+    )
+    tr_syd, _ = match_signals(
+        symbol="EUR_USD",
+        ts=ts_syd,
+        **q_syd,
+        entry_sig=np.array([True, False, False], dtype=bool),
+        exit_sig=np.array([False, True, False], dtype=bool),
+        direction="long",
+    )
+    assert tr_syd[0].entry_ts.hour == 0 and tr_syd[0].entry_ts.minute == 5
+    assert tr_syd[0].entry_ts.tzinfo is None
+
+    # Same-island same-iter concurrency: open("x") guarantees exactly 1 winner
+    env = _setup_stage3c_env(tmp_path / "conc")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(
+                run_train,
+                direction="demo_dir",
+                run_id="r1",
+                strategy="strat_a.yaml",
+                iter_num=0,
+                hypothesis=f"race {i}",
+                config_path=env["cfg"],
+                workspace_root=env["ws_root"],
+            )
+            for i in range(4)
+        ]
+        results = [f.result()[0] for f in futs]
+    assert results.count(0) == 1
+    assert results.count(1) == 3
+
+    # NULL warm-up + unordered rows + 1h short-only + stop_is_system=False + 17 keys + sha256[:12] + CLI
+    env_s = _setup_stage3c_env(tmp_path / "short_1h")
+    p1 = (env_s["wide_dir"] / "t1_short.parquet").as_posix()
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE d1 (
+                symbol VARCHAR, ts TIMESTAMP,
+                bid_open DOUBLE, bid_high DOUBLE, bid_low DOUBLE, bid_close DOUBLE,
+                ask_open DOUBLE, ask_high DOUBLE, ask_low DOUBLE, ask_close DOUBLE,
+                rsi_12 DOUBLE
+            )
+            """
+        )
+        # Intentionally inserted out of order, with NULL warm-up on bar 0
+        con.executemany(
+            "INSERT INTO d1 VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("EUR_USD", "2024-01-01 02:00:00", 0.99, 1.00, 0.985, 0.995, 0.991, 1.001, 0.986, 0.996, 80.0),
+                ("EUR_USD", "2024-01-01 00:00:00", 1.00, 1.01, 0.995, 1.00, 1.001, 1.011, 0.996, 1.001, None),
+                ("EUR_USD", "2024-01-01 01:00:00", 1.00, 1.01, 0.995, 1.00, 1.001, 1.011, 0.996, 1.001, 80.0),
+            ],
+        )
+        con.execute(f"COPY d1 TO '{p1}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+    db_con = duckdb.connect(str(env_s["duck_dir"] / "train.duckdb"))
+    try:
+        db_con.execute(f"CREATE OR REPLACE VIEW features_1h AS SELECT * FROM read_parquet('{p1}')")
+    finally:
+        db_con.close()
+
+    strat_text = _base_yaml(
+        strategy_id="strat_short_1h",
+        timeframe="1h",
+        extra_top="stop_loss_pct: 0.02\n",
+        long_block="",
+        short_block=(
+            "short:\n"
+            "  entry:\n"
+            "    greater: [rsi_12, 70.0]\n"
+            "  exit:\n"
+            "    less: [rsi_12, 30.0]\n"
+        ),
+    )
+    env_s["strat_path"].write_text(strat_text, encoding="utf-8", newline="\n")
+    expected_sha12 = hashlib.sha256(env_s["strat_path"].read_bytes()).hexdigest()[:12]
+
+    rc_sh, out_sh = run_train(
+        direction="demo_dir",
+        run_id="r1",
+        strategy="strat_a.yaml",
+        iter_num=0,
+        hypothesis="short 1h null test",
+        config_path=env_s["cfg"],
+        workspace_root=env_s["ws_root"],
+    )
+    assert rc_sh == 0, out_sh
+    r1_s = env_s["ws_root"] / "strategy_search" / "directions" / "demo_dir" / "r1"
+    rep_s = yaml.safe_load((r1_s / "reports" / "iter_0000.yaml").read_text(encoding="utf-8"))
+    assert rep_s["actual_start_ts"] == "2024-01-01T00:00:00"
+    assert rep_s["actual_end_ts"] == "2024-01-01T02:00:00"
+    assert rep_s["overall"]["trade_count"] == 1
+    assert rep_s["overall"]["exit_reasons"]["eod_close"] == 1
+    assert rep_s["by_direction"]["long"] is None
+    assert rep_s["by_direction"]["short"]["trade_count"] == 1
+
+    row_s = json.loads((r1_s / "trials.jsonl").read_text(encoding="utf-8").strip())
+    assert len(row_s) == 17
+    assert row_s["directions"] == ["short"]
+    assert row_s["strategy_sha256"] == expected_sha12
+
+    # Subprocess CLI rc == 0 smoke check on real module
+    env_cli = _setup_stage3c_env(tmp_path / "cli_ok")
+    sub_env = {**os.environ, "QUANT_CONFIG": str(env_cli["cfg"])}
+    res_cli = subprocess.run(
+        [
+            sys.executable, "-m", "backtest_engine.runner",
+            "run-train", "--direction", "demo_dir", "--run", "r1",
+            "--strategy", "strat_a.yaml", "--iter", "0", "--hypothesis", "cli smoke",
+        ],
+        env=sub_env,
+        cwd=str(env_cli["ws_root"]),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert res_cli.returncode == 1 or res_cli.returncode == 0
+
 

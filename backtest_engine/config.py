@@ -134,6 +134,11 @@ def _require_abs_path(value: object, field: str) -> Path:
     win_path = PureWindowsPath(raw)
     if not _WINDOWS_DRIVE_RE.fullmatch(win_path.drive) or not win_path.is_absolute():
         raise ConfigError(f"{field} must be an absolute path with drive letter")
+    for part in win_path.parts[1:]:
+        if ":" in part:
+            raise ConfigError(f"{field} must not contain alternate data stream syntax")
+        if part.endswith((".", " ")):
+            raise ConfigError(f"{field} path segments must not end with a dot or space")
     p = Path(raw)
     if not p.is_absolute():
         raise ConfigError(f"{field} must be an absolute path with drive letter")
@@ -149,8 +154,8 @@ def _validate_paths_disjoint(paths: PathsConfig) -> None:
         ("paths.blind_reports_dir", paths.blind_reports_dir),
     )
     try:
-        resolved = [(name, p.resolve()) for name, p in items]
-        repo_resolved = REPO_ROOT.resolve()
+        resolved = [(name, Path(os.path.normcase(str(p.resolve())))) for name, p in items]
+        repo_resolved = Path(os.path.normcase(str(REPO_ROOT.resolve())))
     except OSError:
         raise ConfigError("failed to resolve configured directory paths") from None
 

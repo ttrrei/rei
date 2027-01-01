@@ -53,6 +53,9 @@ COMPARE_OPS: frozenset[str] = frozenset(
 _MERGE_TAG = "tag:yaml.org,2002:merge"
 _BOOL_TAG = "tag:yaml.org,2002:bool"
 _NULL_TAG = "tag:yaml.org,2002:null"
+_INT_TAG = "tag:yaml.org,2002:int"
+_FLOAT_TAG = "tag:yaml.org,2002:float"
+_STRICT_INT_RE = re.compile(r"^[+-]?(?:0|[1-9][0-9]*)$")
 _RESERVED_YAML_WORDS = frozenset({"on", "off", "yes", "no", "true", "false", "null"})
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -140,13 +143,24 @@ class _StrictYamlLoader(yaml.SafeLoader):  # type: ignore[misc]  # PyYAML has no
         event = self.peek_event()
         if getattr(event, "anchor", None) is not None:
             raise YamlRuleError("YAML anchor is not allowed") from None
+        if isinstance(event, yaml.ScalarEvent):
+            is_implicit = any(event.implicit)
+        elif isinstance(event, (yaml.SequenceStartEvent, yaml.MappingStartEvent)):
+            is_implicit = bool(event.implicit)
+        else:
+            is_implicit = True
+        if event.tag is not None and not is_implicit:
+            raise YamlRuleError("explicit YAML tag is not allowed") from None
         return super().compose_node(parent, index)
 
     def construct_scalar(self, node: yaml.ScalarNode) -> object:
-        if node.style is None and (
-            node.tag in (_BOOL_TAG, _NULL_TAG) or node.value.lower() in _RESERVED_YAML_WORDS
-        ):
-            raise YamlRuleError("unquoted YAML reserved word is not allowed") from None
+        if node.style is None:
+            if node.tag in (_BOOL_TAG, _NULL_TAG) or node.value.lower() in _RESERVED_YAML_WORDS:
+                raise YamlRuleError("unquoted YAML reserved word is not allowed") from None
+            if node.tag == _INT_TAG and not _STRICT_INT_RE.fullmatch(node.value):
+                raise YamlRuleError("non-decimal or underscored integer literal is not allowed") from None
+            if node.tag == _FLOAT_TAG and (":" in node.value or "_" in node.value):
+                raise YamlRuleError("sexagesimal or underscored float literal is not allowed") from None
         return super().construct_scalar(node)
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
@@ -183,8 +197,6 @@ def _validate_strategy_id(value: object) -> str:
         raise YamlRuleError("strategy_id must be a string")
     if not _IDENT_RE.fullmatch(value):
         raise YamlRuleError(f"strategy_id does not match [a-z][a-z0-9_]{{0,63}}: {value!r}")
-    if value in _RESERVED_YAML_WORDS:
-        raise YamlRuleError(f"strategy_id must not be a PyYAML reserved word: {value!r}")
     if value in _WINDOWS_RESERVED_NAMES:
         raise YamlRuleError(f"strategy_id must not be a Windows reserved device name: {value!r}")
     return value
@@ -214,7 +226,10 @@ def _validate_symbols(value: object) -> tuple[str, ...]:
 def _validate_pct_whitelist(value: object, field: str, whitelist: tuple[float, ...]) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise YamlRuleError(f"{field} must be a numeric value in {list(whitelist)}")
-    fval = float(value)
+    try:
+        fval = float(value)
+    except OverflowError:
+        raise YamlRuleError(f"{field} must be finite") from None
     if not math.isfinite(fval):
         raise YamlRuleError(f"{field} must be finite")
     if fval not in whitelist:
@@ -291,7 +306,10 @@ def _parse_rule_node(
             raise YamlRuleError(
                 f"second operand of {op!r} must be a column name or finite int/float, got {type(right_raw).__name__}"
             )
-        fval = float(right_raw)
+        try:
+            fval = float(right_raw)
+        except OverflowError:
+            raise YamlRuleError(f"second operand of {op!r} must be finite") from None
         if not math.isfinite(fval):
             raise YamlRuleError(f"second operand of {op!r} must be finite")
         return CompareNode(op=op, left=left_col, right_column=None, right_value=fval), 1, 1
@@ -353,7 +371,7 @@ def parse_strategy_yaml(raw: str | bytes, *, valid_columns: Collection[str]) -> 
         loaded = yaml.load(text, Loader=_StrictYamlLoader)
     except YamlRuleError:
         raise
-    except (yaml.YAMLError, ValueError):
+    except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         raise YamlRuleError("failed to parse strategy YAML") from None
 
     if not isinstance(loaded, dict):
@@ -397,16 +415,21 @@ def parse_strategy_yaml(raw: str | bytes, *, valid_columns: Collection[str]) -> 
     suggestion_pool = sorted(valid_set - _FORBIDDEN_OPERAND_COLUMNS)
     referenced: set[str] = set()
 
-    long_rule = (
-        _parse_direction("long", loaded["long"], valid_set, suggestion_pool, referenced)
-        if "long" in loaded
-        else None
-    )
-    short_rule = (
-        _parse_direction("short", loaded["short"], valid_set, suggestion_pool, referenced)
-        if "short" in loaded
-        else None
-    )
+    try:
+        long_rule = (
+            _parse_direction("long", loaded["long"], valid_set, suggestion_pool, referenced)
+            if "long" in loaded
+            else None
+        )
+        short_rule = (
+            _parse_direction("short", loaded["short"], valid_set, suggestion_pool, referenced)
+            if "short" in loaded
+            else None
+        )
+    except YamlRuleError:
+        raise
+    except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        raise YamlRuleError("failed to parse strategy rule node") from None
 
     extra_cols = tuple(sorted(referenced - set(REQUIRED_BASE_COLUMNS)))
     projection_columns = (*REQUIRED_BASE_COLUMNS, *extra_cols)

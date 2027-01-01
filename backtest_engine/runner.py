@@ -20,7 +20,7 @@ import numpy as np
 import yaml
 
 from backtest_engine.config import REPO_ROOT, ConfigError, load_config, redact
-from backtest_engine.duckdb_util import file_lock, open_duckdb
+from backtest_engine.duckdb_util import _quote_ident, file_lock, open_duckdb
 from backtest_engine.matcher import TradeRecord, match_signals
 from backtest_engine.metrics import compute_report_metrics
 from backtest_engine.signals import evaluate_direction_signals
@@ -52,6 +52,9 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 _MERGE_TAG = "tag:yaml.org,2002:merge"
 _BOOL_TAG = "tag:yaml.org,2002:bool"
 _NULL_TAG = "tag:yaml.org,2002:null"
+_INT_TAG = "tag:yaml.org,2002:int"
+_FLOAT_TAG = "tag:yaml.org,2002:float"
+_STRICT_INT_RE = re.compile(r"^[+-]?(?:0|[1-9][0-9]*)$")
 
 _CSV_COLUMNS: tuple[str, ...] = (
     "symbol",
@@ -69,9 +72,10 @@ _MAX_STDOUT_BYTES = 1024
 
 
 class _RunnerError(RuntimeError):
-    def __init__(self, error_kind: str, message: str) -> None:
+    def __init__(self, error_kind: str, message: str, *, strategy_id: str | None = None) -> None:
         super().__init__(message)
         self.error_kind = error_kind
+        self.strategy_id = strategy_id
 
 
 class _StrictMetaLoader(yaml.SafeLoader):  # type: ignore[misc]  # PyYAML has no stubs
@@ -83,13 +87,24 @@ class _StrictMetaLoader(yaml.SafeLoader):  # type: ignore[misc]  # PyYAML has no
         event = self.peek_event()
         if getattr(event, "anchor", None) is not None:
             raise YamlRuleError("YAML anchor is not allowed") from None
+        if isinstance(event, yaml.ScalarEvent):
+            is_implicit = any(event.implicit)
+        elif isinstance(event, (yaml.SequenceStartEvent, yaml.MappingStartEvent)):
+            is_implicit = bool(event.implicit)
+        else:
+            is_implicit = True
+        if event.tag is not None and not is_implicit:
+            raise YamlRuleError("explicit YAML tag is not allowed") from None
         return super().compose_node(parent, index)
 
     def construct_scalar(self, node: yaml.ScalarNode) -> object:
-        if node.style is None and (
-            node.tag in (_BOOL_TAG, _NULL_TAG) or node.value.lower() in _RESERVED_YAML_WORDS
-        ):
-            raise YamlRuleError("unquoted YAML reserved word is not allowed") from None
+        if node.style is None:
+            if node.tag in (_BOOL_TAG, _NULL_TAG) or node.value.lower() in _RESERVED_YAML_WORDS:
+                raise YamlRuleError("unquoted YAML reserved word is not allowed") from None
+            if node.tag == _INT_TAG and not _STRICT_INT_RE.fullmatch(node.value):
+                raise YamlRuleError("non-decimal or underscored integer literal is not allowed") from None
+            if node.tag == _FLOAT_TAG and (":" in node.value or "_" in node.value):
+                raise YamlRuleError("sexagesimal or underscored float literal is not allowed") from None
         return super().construct_scalar(node)
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
@@ -110,28 +125,52 @@ def _norm_zero(val: float) -> float:
     return 0.0 if val == 0.0 else float(val)
 
 
+def _sanitize_str(text: str, par_url: str) -> str:
+    safe = text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return redact(safe, par_url)
+
+
+def _truncate_redacted(val: object, par_url: str, limit: int = 64) -> str | None:
+    if val is None:
+        return None
+    return _sanitize_str(str(val), par_url)[:limit]
+
+
 def _to_json_line(payload: dict[str, object], par_url: str) -> str:
-    clean = _sanitize_obj(payload)
+    clean = _sanitize_obj(payload, par_url)
     line = json.dumps(clean, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-    redacted = redact(line, par_url)
-    if len(redacted.encode("utf-8")) >= _MAX_STDOUT_BYTES:
-        fallback = {
-            "status": payload.get("status", "error"),
-            "error_kind": payload.get("error_kind"),
-            "direction": payload.get("direction"),
-            "run_id": payload.get("run_id"),
+    if len((line + "\n").encode("utf-8")) >= _MAX_STDOUT_BYTES:
+        fallback: dict[str, object] = {
+            "status": _truncate_redacted(payload.get("status", "error"), par_url, 16) or "error",
+            "error_kind": _truncate_redacted(payload.get("error_kind"), par_url, 64),
+            "direction": _truncate_redacted(payload.get("direction"), par_url, 64),
+            "run_id": _truncate_redacted(payload.get("run_id"), par_url, 64),
             "iter": payload.get("iter"),
-            "strategy_id": payload.get("strategy_id"),
+            "strategy_id": _truncate_redacted(payload.get("strategy_id"), par_url, 64),
             "error_message": "message truncated",
         }
-        redacted = redact(
-            json.dumps(_sanitize_obj(fallback), ensure_ascii=True, allow_nan=False, separators=(",", ":")),
-            par_url,
+        line = json.dumps(
+            _sanitize_obj(fallback, par_url),
+            ensure_ascii=True,
+            allow_nan=False,
+            separators=(",", ":"),
         )
-    return redacted
+        if len((line + "\n").encode("utf-8")) >= _MAX_STDOUT_BYTES:
+            minimal = {
+                "status": _truncate_redacted(payload.get("status", "error"), par_url, 16) or "error",
+                "error_kind": _truncate_redacted(payload.get("error_kind"), par_url, 64),
+                "error_message": "message truncated",
+            }
+            line = json.dumps(
+                _sanitize_obj(minimal, par_url),
+                ensure_ascii=True,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+    return line
 
 
-def _sanitize_obj(obj: object) -> object:
+def _sanitize_obj(obj: object, par_url: str = "") -> object:
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, (np.bool_,)):
@@ -147,14 +186,14 @@ def _sanitize_obj(obj: object) -> object:
         dt = obj.astimezone(UTC).replace(tzinfo=None) if obj.tzinfo is not None else obj
         return dt.isoformat(timespec="seconds")
     if isinstance(obj, str):
-        return obj
+        return _sanitize_str(obj, par_url)
     if isinstance(obj, Path):
-        return obj.as_posix()
+        return _sanitize_str(obj.as_posix(), par_url)
     if isinstance(obj, dict):
-        return {str(k): _sanitize_obj(v) for k, v in obj.items()}
+        return {_sanitize_str(str(k), par_url): _sanitize_obj(v, par_url) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return [_sanitize_obj(v) for v in obj]
-    return str(obj)
+        return [_sanitize_obj(v, par_url) for v in obj]
+    return _sanitize_str(str(obj), par_url)
 
 
 def _assert_no_nonfinite_float(obj: object) -> None:
@@ -169,15 +208,8 @@ def _assert_no_nonfinite_float(obj: object) -> None:
 
 
 def _dump_report_exclusive(path: Path, report: dict[str, object], par_url: str) -> None:
-    sanitized = _sanitize_obj(report)
-    if isinstance(sanitized, dict):
-        for k in ("error_message",):
-            val = sanitized.get(k)
-            if isinstance(val, str):
-                sanitized[k] = redact(val, par_url)
+    sanitized = _sanitize_obj(report, par_url)
     dumped = yaml.safe_dump(sanitized, sort_keys=False, allow_unicode=True)
-    if "!!python/" in dumped:
-        raise _RunnerError("internal", "unsafe YAML tag emitted during report serialization")
     round_trip = yaml.safe_load(dumped)
     _assert_no_nonfinite_float(round_trip)
 
@@ -188,23 +220,29 @@ def _dump_report_exclusive(path: Path, report: dict[str, object], par_url: str) 
         fh.write(dumped)
 
 
-def _check_safe_path(path: Path, label: str, *, base_dir: Path | None = None) -> Path:
+def _check_safe_path(
+    path: Path,
+    label: str,
+    *,
+    base_dir: Path | None = None,
+    error_kind: str = "yaml_schema",
+) -> Path:
     raw = str(path)
     if "\x00" in raw:
-        raise _RunnerError("yaml_schema", f"{label} must not contain NUL bytes")
+        raise _RunnerError(error_kind, f"{label} must not contain NUL bytes")
     if raw.startswith(("\\\\", "//")):
-        raise _RunnerError("yaml_schema", f"{label} must not be a UNC path")
+        raise _RunnerError(error_kind, f"{label} must not be a UNC path")
     abs_path = Path(os.path.abspath(raw))
     for candidate in (abs_path, *abs_path.parents):
         if candidate.is_symlink():
-            raise _RunnerError("yaml_schema", f"{label} must not be or traverse a symlink")
+            raise _RunnerError(error_kind, f"{label} must not be or traverse a symlink")
         if candidate.is_junction():
-            raise _RunnerError("yaml_schema", f"{label} must not be or traverse an NTFS junction")
+            raise _RunnerError(error_kind, f"{label} must not be or traverse an NTFS junction")
     resolved = abs_path.resolve()
     if base_dir is not None:
         base_resolved = base_dir.resolve()
         if not resolved.is_relative_to(base_resolved):
-            raise _RunnerError("yaml_schema", f"{label} escapes allowed directory")
+            raise _RunnerError(error_kind, f"{label} escapes allowed directory")
     return resolved
 
 
@@ -239,6 +277,13 @@ def _validate_abs_drive_path(raw: str | Path, label: str, *, base_dir: Path) -> 
     wp = PureWindowsPath(s)
     if not _WINDOWS_DRIVE_RE.fullmatch(wp.drive) or not wp.is_absolute():
         raise _RunnerError("yaml_schema", f"{label} must be an absolute path with drive letter")
+    for part in wp.parts[1:]:
+        if ":" in part:
+            raise _RunnerError("yaml_schema", f"{label} must not contain alternate data stream syntax")
+        if part.endswith((".", " ")):
+            raise _RunnerError("yaml_schema", f"{label} path segments must not end with a dot or space")
+        if part.split(".", 1)[0].lower() in _WINDOWS_RESERVED_NAMES:
+            raise _RunnerError("yaml_schema", f"{label} must not use a Windows reserved device name")
     p = Path(s)
     if not p.is_absolute():
         raise _RunnerError("yaml_schema", f"{label} must be an absolute path with drive letter")
@@ -248,8 +293,16 @@ def _validate_abs_drive_path(raw: str | Path, label: str, *, base_dir: Path) -> 
     return resolved
 
 
+def _reject_forbidden_blind_path(path: Path, label: str) -> None:
+    if path.name.lower() in ("trials.jsonl", "trials.jsonl.lock"):
+        raise _RunnerError("yaml_schema", f"{label} must not be named trials.jsonl or trials.jsonl.lock")
+    for part in path.parts:
+        if part.lower() == "reports":
+            raise _RunnerError("yaml_schema", f"{label} must not contain a reports directory segment")
+
+
 def _read_hex12_strict(path: Path, label: str) -> str:
-    _check_safe_path(path, label)
+    _check_safe_path(path, label, error_kind="dataset_unavailable")
     if not path.is_file():
         raise _RunnerError("dataset_unavailable", f"missing required ID file: {label}")
     try:
@@ -263,7 +316,7 @@ def _read_hex12_strict(path: Path, label: str) -> str:
 
 
 def _verify_three_ids(wide_dir: Path, db_path: Path) -> tuple[str, str, str]:
-    _check_safe_path(db_path, "duckdb path")
+    _check_safe_path(db_path, "duckdb path", error_kind="dataset_unavailable")
     if not db_path.is_file():
         raise _RunnerError("dataset_unavailable", f"database file not found: {db_path.name}")
     base_id = _read_hex12_strict(wide_dir / "BASE_BUILD_ID", "BASE_BUILD_ID")
@@ -302,7 +355,7 @@ def _preread_timeframe(raw_bytes: bytes) -> str:
         loaded = yaml.load(text, Loader=_StrictMetaLoader)
     except YamlRuleError as exc:
         raise _RunnerError("yaml_schema", str(exc)) from None
-    except (yaml.YAMLError, ValueError):
+    except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
         raise _RunnerError("yaml_schema", "failed to parse strategy YAML") from None
     if not isinstance(loaded, dict):
         raise _RunnerError("yaml_schema", "strategy YAML root must be a mapping")
@@ -349,15 +402,18 @@ def _empty_report(
     }
 
 
+def _reject_json_constant(val: str) -> NoReturn:
+    raise ValueError(f"non-standard JSON constant rejected: {val}")
+
+
 def _append_trial_locked(run_dir: Path, row: dict[str, object], par_url: str) -> None:
     trials_path = run_dir / "trials.jsonl"
     lock_path = run_dir / "trials.jsonl.lock"
     _check_safe_path(trials_path, "trials.jsonl")
     _check_safe_path(lock_path, "trials.jsonl.lock")
 
-    line_obj = _sanitize_obj(row)
-    line = json.dumps(line_obj, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-    line = redact(line, par_url) + "\n"
+    line_obj = _sanitize_obj(row, par_url)
+    line = json.dumps(line_obj, ensure_ascii=True, allow_nan=False, separators=(",", ":")) + "\n"
 
     with file_lock(lock_path, non_blocking=False, timeout_s=30.0):
         if trials_path.exists():
@@ -369,12 +425,14 @@ def _append_trial_locked(run_dir: Path, row: dict[str, object], par_url: str) ->
                     existing_text = data.decode("utf-8")
                 except UnicodeDecodeError:
                     raise _RunnerError("internal", "trials.jsonl contains invalid UTF-8") from None
-                for raw_line in existing_text.splitlines():
+                if "\r" in existing_text:
+                    raise _RunnerError("internal", "trials.jsonl contains CR character")
+                for raw_line in existing_text.split("\n")[:-1]:
                     if not raw_line.strip():
                         raise _RunnerError("internal", "trials.jsonl contains an empty line")
                     try:
-                        parsed = json.loads(raw_line)
-                    except json.JSONDecodeError:
+                        parsed = json.loads(raw_line, parse_constant=_reject_json_constant)
+                    except (json.JSONDecodeError, ValueError):
                         raise _RunnerError("internal", "trials.jsonl contains a corrupt JSON line") from None
                     if not isinstance(parsed, dict):
                         raise _RunnerError("internal", "trials.jsonl line is not a JSON object")
@@ -391,7 +449,13 @@ def _execute_backtest(
     timeframe: str,
 ) -> tuple[StrategyRule, dict[str, object], str | None, str | None, list[dict[str, object]]]:
     view_name = f"features_{timeframe}"
-    with open_duckdb(db_path, temp_directory=wide_dir / "duckdb_tmp") as con:
+    try:
+        ctx = open_duckdb(db_path, temp_directory=wide_dir / "duckdb_tmp")
+        con = ctx.__enter__()
+    except (duckdb.Error, ValueError, OSError):
+        raise _RunnerError("dataset_unavailable", "failed to open database") from None
+
+    try:
         try:
             meta_rows = con.execute("SELECT build_id FROM build_meta").fetchall()
         except duckdb.Error:
@@ -411,7 +475,8 @@ def _execute_backtest(
             raise _RunnerError(exc.error_kind, str(exc)) from None
 
         proj_cols = rule.projection_columns
-        select_sql = f"SELECT {', '.join(proj_cols)} FROM {view_name} WHERE symbol = ? ORDER BY ts"
+        quoted_cols = ", ".join(_quote_ident(c) for c in proj_cols)
+        select_sql = f"SELECT {quoted_cols} FROM {view_name} WHERE symbol = ? ORDER BY ts"
 
         all_trades: list[TradeRecord] = []
         all_warnings: list[dict[str, object]] = []
@@ -429,9 +494,17 @@ def _execute_backtest(
             try:
                 rows = con.execute(select_sql, [sym]).fetchall()
             except duckdb.Error:
-                raise _RunnerError("dataset_unavailable", f"failed to query {view_name} for {sym}") from None
+                raise _RunnerError(
+                    "dataset_unavailable",
+                    f"failed to query {view_name} for {sym}",
+                    strategy_id=rule.strategy_id,
+                ) from None
             if not rows:
-                raise _RunnerError("dataset_unavailable", f"no rows returned for symbol {sym}")
+                raise _RunnerError(
+                    "dataset_unavailable",
+                    f"no rows returned for symbol {sym}",
+                    strategy_id=rule.strategy_id,
+                )
 
             col_data: dict[str, list[object]] = {c: [] for c in proj_cols}
             for row in rows:
@@ -446,70 +519,78 @@ def _execute_backtest(
             if isinstance(last_ts, datetime):
                 max_ts = last_ts if max_ts is None else max(max_ts, last_ts)
 
-            arrays: dict[str, np.ndarray] = {}
-            for c in proj_cols:
-                if c in ("ts", "symbol"):
-                    continue
-                arrays[c] = np.array(
-                    [np.nan if v is None else float(v) for v in col_data[c]],  # type: ignore[arg-type]
-                    dtype=np.float64,
-                )
+            try:
+                arrays: dict[str, np.ndarray] = {}
+                for c in proj_cols:
+                    if c in ("ts", "symbol"):
+                        continue
+                    arrays[c] = np.array(
+                        [np.nan if v is None else float(v) for v in col_data[c]],  # type: ignore[arg-type]
+                        dtype=np.float64,
+                    )
 
-            quote_kwargs = {
-                "bid_open": arrays["bid_open"],
-                "bid_high": arrays["bid_high"],
-                "bid_low": arrays["bid_low"],
-                "bid_close": arrays["bid_close"],
-                "ask_open": arrays["ask_open"],
-                "ask_high": arrays["ask_high"],
-                "ask_low": arrays["ask_low"],
-                "ask_close": arrays["ask_close"],
-            }
+                quote_kwargs = {
+                    "bid_open": arrays["bid_open"],
+                    "bid_high": arrays["bid_high"],
+                    "bid_low": arrays["bid_low"],
+                    "bid_close": arrays["bid_close"],
+                    "ask_open": arrays["ask_open"],
+                    "ask_high": arrays["ask_high"],
+                    "ask_low": arrays["ask_low"],
+                    "ask_close": arrays["ask_close"],
+                }
 
-            if rule.long is not None:
-                e_sig, x_sig, warns = evaluate_direction_signals(rule.long, arrays, direction="long")
-                all_warnings.extend(warns)
-                sym_trades, re_cnt = match_signals(
-                    symbol=sym,
-                    ts=ts_list,
-                    **quote_kwargs,
-                    entry_sig=e_sig,
-                    exit_sig=x_sig,
-                    direction="long",
-                    timeframe=rule.timeframe,
-                    stop_loss_pct=rule.stop_loss_pct,
-                    stop_is_system=rule.stop_is_system,
-                    take_profit_pct=rule.take_profit_pct,
-                    max_hold_bars=rule.max_hold_bars,
-                )
-                all_trades.extend(sym_trades)
-                reentry_by_dir["long"] += re_cnt
+                if rule.long is not None:
+                    e_sig, x_sig, warns = evaluate_direction_signals(rule.long, arrays, direction="long")
+                    all_warnings.extend(warns)
+                    sym_trades, re_cnt = match_signals(
+                        symbol=sym,
+                        ts=ts_list,
+                        **quote_kwargs,
+                        entry_sig=e_sig,
+                        exit_sig=x_sig,
+                        direction="long",
+                        timeframe=rule.timeframe,
+                        stop_loss_pct=rule.stop_loss_pct,
+                        stop_is_system=rule.stop_is_system,
+                        take_profit_pct=rule.take_profit_pct,
+                        max_hold_bars=rule.max_hold_bars,
+                    )
+                    all_trades.extend(sym_trades)
+                    reentry_by_dir["long"] += re_cnt
 
-            if rule.short is not None:
-                e_sig, x_sig, warns = evaluate_direction_signals(rule.short, arrays, direction="short")
-                all_warnings.extend(warns)
-                sym_trades, re_cnt = match_signals(
-                    symbol=sym,
-                    ts=ts_list,
-                    **quote_kwargs,
-                    entry_sig=e_sig,
-                    exit_sig=x_sig,
-                    direction="short",
-                    timeframe=rule.timeframe,
-                    stop_loss_pct=rule.stop_loss_pct,
-                    stop_is_system=rule.stop_is_system,
-                    take_profit_pct=rule.take_profit_pct,
-                    max_hold_bars=rule.max_hold_bars,
-                )
-                all_trades.extend(sym_trades)
-                reentry_by_dir["short"] += re_cnt
+                if rule.short is not None:
+                    e_sig, x_sig, warns = evaluate_direction_signals(rule.short, arrays, direction="short")
+                    all_warnings.extend(warns)
+                    sym_trades, re_cnt = match_signals(
+                        symbol=sym,
+                        ts=ts_list,
+                        **quote_kwargs,
+                        entry_sig=e_sig,
+                        exit_sig=x_sig,
+                        direction="short",
+                        timeframe=rule.timeframe,
+                        stop_loss_pct=rule.stop_loss_pct,
+                        stop_is_system=rule.stop_is_system,
+                        take_profit_pct=rule.take_profit_pct,
+                        max_hold_bars=rule.max_hold_bars,
+                    )
+                    all_trades.extend(sym_trades)
+                    reentry_by_dir["short"] += re_cnt
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise _RunnerError("internal", str(exc), strategy_id=rule.strategy_id) from None
+    finally:
+        ctx.__exit__(None, None, None)
 
-    metrics = compute_report_metrics(
-        all_trades,
-        symbols=rule.symbols,
-        enabled_directions=enabled_dirs,
-        reentry_by_direction=reentry_by_dir,
-    )
+    try:
+        metrics = compute_report_metrics(
+            all_trades,
+            symbols=rule.symbols,
+            enabled_directions=enabled_dirs,
+            reentry_by_direction=reentry_by_dir,
+        )
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise _RunnerError("internal", str(exc), strategy_id=rule.strategy_id) from None
     metrics["__trades__"] = all_trades
     start_s = min_ts.isoformat(timespec="seconds") if min_ts is not None else None
     end_s = max_ts.isoformat(timespec="seconds") if max_ts is not None else None
@@ -675,6 +756,8 @@ def run_train(
         }
     except _RunnerError as exc:
         rc = 1
+        if strategy_id is None and exc.strategy_id is not None:
+            strategy_id = exc.strategy_id
         err_msg = redact(str(exc), par_url)
         report = _empty_report(
             direction=direction,
@@ -723,7 +806,7 @@ def run_train(
             },
             par_url,
         )
-    except (_RunnerError, OSError, yaml.YAMLError) as exc:
+    except (_RunnerError, OSError, yaml.YAMLError, UnicodeEncodeError) as exc:
         return 1, _to_json_line(
             {
                 "status": "error",
@@ -739,7 +822,7 @@ def run_train(
 
     try:
         _append_trial_locked(run_dir, trial_row, par_url)
-    except (_RunnerError, OSError, TimeoutError) as exc:
+    except (_RunnerError, OSError, TimeoutError, ValueError) as exc:
         return 1, _to_json_line(
             {
                 "status": "error",
@@ -805,9 +888,11 @@ def run_blind(
         _validate_strategy_filename(strategy)
         blind_dir = cfg.paths.blind_reports_dir
         out_rep_path = _validate_abs_drive_path(out_report, "out-report", base_dir=blind_dir)
+        _reject_forbidden_blind_path(out_rep_path, "out-report")
         dump_path: Path | None = None
         if dump_trades is not None:
             dump_path = _validate_abs_drive_path(dump_trades, "dump-trades", base_dir=blind_dir)
+            _reject_forbidden_blind_path(dump_path, "dump-trades")
             if dump_path == out_rep_path:
                 raise _RunnerError("yaml_schema", "out-report and dump-trades must be different paths")
         if out_rep_path.exists():
@@ -876,6 +961,8 @@ def run_blind(
         }
     except _RunnerError as exc:
         rc = 1
+        if strategy_id is None and exc.strategy_id is not None:
+            strategy_id = exc.strategy_id
         report = _empty_report(
             direction=direction,
             run_id=run_id,
@@ -911,7 +998,7 @@ def run_blind(
                             t.exit_reason,
                         ]
                     )
-    except (FileExistsError, _RunnerError, OSError, yaml.YAMLError) as exc:
+    except (FileExistsError, _RunnerError, OSError, yaml.YAMLError, UnicodeEncodeError) as exc:
         return 1, _to_json_line(
             {
                 "status": "error",
@@ -976,23 +1063,34 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-    if args.command == "run-train":
-        rc, line = run_train(
-            direction=args.direction,
-            run_id=args.run_id,
-            strategy=args.strategy,
-            iter_num=args.iter_num,
-            hypothesis=args.hypothesis,
-        )
-    else:
-        rc, line = run_blind(
-            direction=args.direction,
-            run_id=args.run_id,
-            strategy=args.strategy,
-            out_report=args.out_report,
-            dump_trades=args.dump_trades,
+    try:
+        parser = _build_parser()
+        args = parser.parse_args(argv)
+        if args.command == "run-train":
+            rc, line = run_train(
+                direction=args.direction,
+                run_id=args.run_id,
+                strategy=args.strategy,
+                iter_num=args.iter_num,
+                hypothesis=args.hypothesis,
+            )
+        else:
+            rc, line = run_blind(
+                direction=args.direction,
+                run_id=args.run_id,
+                strategy=args.strategy,
+                out_report=args.out_report,
+                dump_trades=args.dump_trades,
+            )
+    except (MemoryError, RecursionError, UnicodeDecodeError) as exc:
+        rc = 1
+        line = _to_json_line(
+            {
+                "status": "error",
+                "error_kind": "internal",
+                "error_message": type(exc).__name__,
+            },
+            "",
         )
     sys.stdout.write(line + "\n")
     return rc

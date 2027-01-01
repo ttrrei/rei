@@ -39,34 +39,48 @@ def _core_stats(r: np.ndarray) -> dict[str, object]:
             "max_drawdown_ledger": None,
         }
 
-    total_sum = _norm_zero(float(np.sum(r)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        raw_total_sum = float(np.sum(r))
+        pos_sum = float(np.sum(r[r > 0.0]))
+        neg_sum = float(-np.sum(r[r < 0.0]))
+        cum = np.cumsum(r)
+    total_sum: float | None = _norm_zero(raw_total_sum) if math.isfinite(raw_total_sum) else None
     win_rate = _norm_zero(float(np.sum(r > 0.0)) / n)
 
-    pos_sum = float(np.sum(r[r > 0.0]))
-    neg_sum = float(-np.sum(r[r < 0.0]))
     profit_factor: float | None
-    if pos_sum == 0.0 and neg_sum == 0.0:
+    if not math.isfinite(pos_sum) or not math.isfinite(neg_sum):
+        profit_factor = None
+    elif pos_sum == 0.0 and neg_sum == 0.0:
         profit_factor = None
     elif neg_sum == 0.0 and pos_sum > 0.0:
         profit_factor = 999.0
     elif pos_sum == 0.0 and neg_sum > 0.0:
         profit_factor = 0.0
     else:
-        profit_factor = _norm_zero(pos_sum / neg_sum)
+        pf_val = pos_sum / neg_sum
+        profit_factor = _norm_zero(pf_val) if math.isfinite(pf_val) else None
 
     sharpe: float | None
     if n < 2 or bool(np.all(r == r[0])):
         sharpe = None
     else:
-        std = float(np.std(r, ddof=1))
-        if std == 0.0 or not math.isfinite(std):
+        with np.errstate(over="ignore", invalid="ignore"):
+            std = float(np.std(r, ddof=1))
+            mean_r = float(np.mean(r))
+        if std == 0.0 or not math.isfinite(std) or not math.isfinite(mean_r):
             sharpe = None
         else:
-            sharpe = _norm_zero(float(np.mean(r)) / std)
+            sr_val = mean_r / std
+            sharpe = _norm_zero(sr_val) if math.isfinite(sr_val) else None
 
-    cum = np.cumsum(r)
-    peak = np.maximum(0.0, np.maximum.accumulate(cum))
-    max_dd = _norm_zero(float(np.max(peak - cum)))
+    max_dd: float | None
+    if not bool(np.all(np.isfinite(cum))):
+        max_dd = None
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            peak = np.maximum(0.0, np.maximum.accumulate(cum))
+            dd_val = float(np.max(peak - cum))
+        max_dd = _norm_zero(dd_val) if math.isfinite(dd_val) else None
 
     return {
         "trade_count": n,
@@ -132,7 +146,9 @@ def summarize_trades(
             total_return_compound = _norm_zero(float(math.expm1(log_sum)))
             geo_mean_return = _norm_zero(float(math.expm1(log_sum / n)))
 
-    avg_return = _norm_zero(float(np.mean(r)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        raw_avg = float(np.mean(r))
+    avg_return: float | None = _norm_zero(raw_avg) if math.isfinite(raw_avg) else None
     avg_hold_bars = _norm_zero(float(sum(t.hold_bars for t in sorted_trades)) / n)
     max_dd = core["max_drawdown_ledger"]
 

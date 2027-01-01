@@ -220,24 +220,40 @@ def match_signals(
                     reason = "take_profit"
                     exited = True
         elif in_pos:
-            if pending_exit_sig:
-                if is_long:
-                    if bid_open[t] <= p_sl:
-                        exit_price = min(float(bid_open[t]), p_sl)
-                        reason = sl_reason
-                    else:
-                        exit_price = float(bid_open[t])
-                        reason = "exit_sig"
-                else:
-                    if ask_open[t] >= p_sl:
-                        exit_price = max(float(ask_open[t]), p_sl)
-                        reason = sl_reason
-                    else:
-                        exit_price = float(ask_open[t])
-                        reason = "exit_sig"
-                exit_ts_us = int(ts_us[t])
-                exited = True
+            if is_long:
+                if bid_open[t] <= p_sl:
+                    exit_price = min(float(bid_open[t]), p_sl)
+                    exit_ts_us = int(ts_us[t])
+                    reason = sl_reason
+                    exited = True
+                elif has_tp and bid_open[t] >= p_tp:
+                    exit_price = p_tp
+                    exit_ts_us = int(ts_us[t])
+                    reason = "take_profit"
+                    exited = True
+                elif pending_exit_sig:
+                    exit_price = float(bid_open[t])
+                    exit_ts_us = int(ts_us[t])
+                    reason = "exit_sig"
+                    exited = True
             else:
+                if ask_open[t] >= p_sl:
+                    exit_price = max(float(ask_open[t]), p_sl)
+                    exit_ts_us = int(ts_us[t])
+                    reason = sl_reason
+                    exited = True
+                elif has_tp and ask_open[t] <= p_tp:
+                    exit_price = p_tp
+                    exit_ts_us = int(ts_us[t])
+                    reason = "take_profit"
+                    exited = True
+                elif pending_exit_sig:
+                    exit_price = float(ask_open[t])
+                    exit_ts_us = int(ts_us[t])
+                    reason = "exit_sig"
+                    exited = True
+
+            if not exited:
                 hold_bars += 1
                 if is_long:
                     if bid_low[t] <= p_sl:
