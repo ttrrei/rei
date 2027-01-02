@@ -1095,3 +1095,159 @@ def test_unpack_note_bool_iter_does_not_collide_with_int_one(tmp_path: Path) -> 
     assert len(lines) == 2
     assert json.loads(lines[1])["iter"] == 1
 
+
+# ---------------------------------------------------------------------------
+# 6. Stage 4a-ux: unpack_web --json and UnpackResult.hypothesis tests
+# ---------------------------------------------------------------------------
+
+_EXPECTED_UNPACK_JSON_KEYS = frozenset(
+    {
+        "written",
+        "unchanged_identical",
+        "note_status",
+        "warnings",
+        "next_iter",
+        "draft_names",
+        "strategy_files",
+        "blocked_by_new_draft",
+        "hypothesis",
+        "commands",
+    }
+)
+
+
+def _run_unpack_json_cli(
+    ws: Path,
+    reply_path: Path,
+    direction: str = "trend",
+    run_id: str = "r1",
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "strategy_search.unpack_web",
+            "--workspace",
+            str(ws),
+            "--direction",
+            direction,
+            "--run",
+            run_id,
+            "--input",
+            str(reply_path),
+            "--json",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+
+def test_unpack_json_strategy_flow_and_idempotent(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path, catalog=_sample_catalog_dict())
+    reply_path = tmp_path / "reply_strat.txt"
+    _write_lf(reply_path, _make_reply(strategy_file="s1.yaml", strategy_body=_valid_strategy_yaml("s1")))
+
+    proc1 = _run_unpack_json_cli(ws, reply_path)
+    assert proc1.returncode == 0, proc1.stderr + proc1.stdout
+    out_lines = proc1.stdout.splitlines()
+    assert len(out_lines) == 1
+    assert out_lines[0].isascii()
+    data1 = json.loads(out_lines[0])
+    assert set(data1.keys()) == _EXPECTED_UNPACK_JSON_KEYS
+    assert data1["written"] == ["s1.yaml"]
+    assert data1["unchanged_identical"] == []
+    assert data1["note_status"] is None
+    assert data1["warnings"] == []
+    assert data1["next_iter"] == 1
+    assert data1["draft_names"] == []
+    assert data1["strategy_files"] == ["s1.yaml"]
+    assert data1["blocked_by_new_draft"] is False
+    assert data1["hypothesis"] == "test rsi mean reversion"
+    assert any("Run-Train" in cmd for cmd in data1["commands"])
+
+    proc2 = _run_unpack_json_cli(ws, reply_path)
+    assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+    data2 = json.loads(proc2.stdout.strip())
+    assert data2["written"] == []
+    assert data2["unchanged_identical"] == ["s1.yaml"]
+
+
+def test_unpack_json_draft_only_flow_has_empty_hypothesis(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path, catalog=_sample_catalog_dict())
+    reply_path = tmp_path / "reply_draft.txt"
+    draft_only = (
+        "===META===\n"
+        "island: trend/r1\n"
+        "strategy_file: NONE\n"
+        "===DRAFT_MD: d1.md===\n" + _valid_draft_md("d1", "d1_24") +
+        "===DRAFT_PY: d1.py===\n" + _valid_draft_py("d1", "d1_24") +
+        "===END===\n"
+    )
+    _write_lf(reply_path, draft_only)
+
+    proc = _run_unpack_json_cli(ws, reply_path)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    out_lines = proc.stdout.splitlines()
+    assert len(out_lines) == 1
+    data = json.loads(out_lines[0])
+    assert set(data.keys()) == _EXPECTED_UNPACK_JSON_KEYS
+    assert sorted(data["written"]) == ["d1.md", "d1.py"]
+    assert data["draft_names"] == ["d1"]
+    assert data["strategy_files"] == []
+    assert data["blocked_by_new_draft"] is False
+    assert data["hypothesis"] == ""
+    assert any("Check-Feature" in cmd for cmd in data["commands"])
+    assert not any("Run-Train" in cmd for cmd in data["commands"])
+
+
+def test_unpack_json_error_exits_one_with_stderr(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path, catalog=_sample_catalog_dict())
+    reply_path = tmp_path / "reply_bad.txt"
+    _write_lf(
+        reply_path,
+        _make_reply(strategy_file="s1.yaml", strategy_body=_valid_strategy_yaml("s1"), include_end=False),
+    )
+
+    proc = _run_unpack_json_cli(ws, reply_path)
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr.startswith("ERROR:")
+
+
+def test_unpack_json_sanitizes_special_chars_and_truncates_hypothesis(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path, catalog=_sample_catalog_dict())
+    reply_path = tmp_path / "reply_hyp.txt"
+    raw_hyp = '  中文\t"quoted"\x07 ' + ("a" * 240)
+    _write_lf(
+        reply_path,
+        _make_reply(hypothesis=raw_hyp, strategy_file="s1.yaml", strategy_body=_valid_strategy_yaml("s1")),
+    )
+
+    proc = _run_unpack_json_cli(ws, reply_path)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    out_lines = proc.stdout.splitlines()
+    assert len(out_lines) == 1
+    assert out_lines[0].isascii()
+    data = json.loads(out_lines[0])
+    hyp = data["hypothesis"]
+    assert len(hyp) == 200
+    assert '"' not in hyp
+    assert "\u201dquoted\u201d" in hyp
+    assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in hyp)
+    assert hyp == hyp.strip()
+    assert hyp.startswith("中文")
+
+    # Direct UnpackResult check matches JSON output
+    unpack_web = _unpack()
+    res = unpack_web.unpack_reply(
+        ws,
+        "trend",
+        "r1",
+        _make_reply(hypothesis=raw_hyp, strategy_file="s1.yaml", strategy_body=_valid_strategy_yaml("s1")),
+    )
+    assert res.hypothesis == hyp
+
+

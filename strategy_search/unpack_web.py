@@ -75,6 +75,7 @@ class UnpackResult:
     draft_names: list[str]
     strategy_files: list[str]
     blocked_by_new_draft: bool
+    hypothesis: str = ""
 
 
 class _StrictYamlLoader(yaml.SafeLoader):  # type: ignore[misc]  # PyYAML has no stubs
@@ -533,6 +534,13 @@ def _reject_json_const(val: str) -> Any:
     raise ValueError(f"non-standard JSON constant {val!r} is not allowed")
 
 
+def _clean_hypothesis(text: str) -> str:
+    flat = re.sub(r"[\x00-\x1f\x7f]+", " ", text).replace('"', "\u201d").strip()
+    if len(flat) > _MAX_HYPOTHESIS_CHARS:
+        flat = flat[:_MAX_HYPOTHESIS_CHARS]
+    return flat
+
+
 def _safe_ps_single_quote(text: str) -> str:
     flat = re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
     flat = flat.translate({0x2018: "'", 0x2019: "'", 0x201A: "'", 0x201B: "'"})
@@ -785,6 +793,7 @@ def unpack_reply(
     if prepared_note is not None:
         note_status = _append_note_locked(island_dir, prepared_note[0], prepared_note[1])
 
+    cleaned_hypothesis = _clean_hypothesis(parsed.meta.get("hypothesis", "")) if strategy_files else ""
     commands: list[str] = []
     for stem in all_draft_stems:
         commands.append(f"Check-Feature -Name {_safe_ps_single_quote(stem)}")
@@ -809,6 +818,7 @@ def unpack_reply(
         draft_names=all_draft_stems,
         strategy_files=strategy_files,
         blocked_by_new_draft=blocked_by_new_draft,
+        hypothesis=cleaned_hypothesis,
     )
 
 
@@ -826,6 +836,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--input", type=Path, default=None, dest="input_path")
     parser.add_argument("--overwrite-draft", action="store_true")
     parser.add_argument("--overwrite-strategy", action="store_true")
+    parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
     args = parser.parse_args(argv)
 
@@ -843,11 +854,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             overwrite_draft=args.overwrite_draft,
             overwrite_strategy=args.overwrite_strategy,
         )
-        print(f"written={res.written} unchanged={res.unchanged_identical} note={res.note_status}")
-        for w in res.warnings:
-            print(f"WARNING: {w}")
-        for cmd in res.commands:
-            print(cmd)
+        if args.as_json:
+            payload = {
+                "written": res.written,
+                "unchanged_identical": res.unchanged_identical,
+                "note_status": res.note_status,
+                "warnings": res.warnings,
+                "next_iter": res.next_iter,
+                "draft_names": res.draft_names,
+                "strategy_files": res.strategy_files,
+                "blocked_by_new_draft": res.blocked_by_new_draft,
+                "hypothesis": res.hypothesis,
+                "commands": res.commands,
+            }
+            print(json.dumps(payload, ensure_ascii=True, allow_nan=False))
+        else:
+            print(f"written={res.written} unchanged={res.unchanged_identical} note={res.note_status}")
+            for w in res.warnings:
+                print(f"WARNING: {w}")
+            for cmd in res.commands:
+                print(cmd)
         return 0
     except (ValueError, OSError, yaml.YAMLError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
