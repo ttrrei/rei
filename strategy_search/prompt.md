@@ -44,6 +44,8 @@ feature_ideas: <可选，逗号分隔>
 2. **仅草稿流**（如修复 `check-feature` FAIL）：`strategy_file: NONE`，不写 `===STRATEGY===` 块，可省略 `hypothesis`；默认 `.md` 与 `.py` 成对给出（仅在使用 `--overwrite-draft` 且另一半已存在 `_drafts/` 时允许单侧修复）。
 3. **策略 + 草稿流**：同时输出策略与草稿，但**禁止**策略引用同轮新起草特征（须先通过 `Check-Feature` 与 `Build-Custom` 后，下一轮再引用）。
 
+`META.island` 必须与顶部 `ISLAND` 一致，`META.strategy_file` 必须与 `===STRATEGY:===` 块名严格 1:1 一致（策略流必填非空 `hypothesis`）。
+
 ## 3. 四个 AI 必踩陷阱（写前自检）
 
 1. **YAML 规则树无 `shift`/算术/`not`**：`max_N` / `donchian_upper_N` 等包络指标**包含当前 bar**，因此 `mid_close > max_24` 恒假；突破条件请改用自定义特征（内用 `shift(1)`）或交叉/比较其它非当根包络指标。
@@ -63,7 +65,70 @@ feature_ideas: <可选，逗号分隔>
   - 逻辑仅 `and`/`or`（无 `not`），单方向 `entry + exit` 节点 `<= 8`、深度 `<= 3`。
   - 标识名满足 `[a-z][a-z0-9_]{0,63}`，避开 PyYAML 保留词与 Windows 保留设备名（`con`/`prn`/`aux`/`nul`/`com1-9`/`lpt1-9`）。
 
-## 5. 评估纪律
+## 5. 规则树 YAML 语法与最小样例
+
+- **7 个比较算子**：`equal`、`greater`、`greater_equal`、`less`、`less_equal`、`cross_above`、`cross_below`。每节点必须是单键映射 `{op: [left_col, right_col_or_number]}`；左操作数必为列名（禁 `ts`/`symbol`）；右操作数可为列名或有限 `int`/`float`（禁 `bool`/`str`/`null`/`NaN`/`inf`，科学计数写 `1.0e-5`）。`cross_above` 在 `t` 为 `(a[t-1] <= b[t-1]) and (a[t] > b[t])`，`cross_below` 为 `(a[t-1] >= b[t-1]) and (a[t] < b[t])`；`t=0` 或含 `NaN` 均为 `False`。
+- **离散风控白名单**：
+  - `stop_loss_pct`：`[0.002, 0.005, 0.01, 0.015, 0.02]`（省略默认 `0.02` 记 `system_stop`）
+  - `take_profit_pct`：`[0.002, 0.005, 0.01, 0.015, 0.02, 0.03, 0.05]`
+  - `max_hold_bars`：`[6, 12, 24, 48, 60, 120, 240]`
+- **撮合口径**：`spread_only`；`t` 根 `close` 确认信号 → `t+1` 根 `open` 成交，多单 `ask_open` 入 / `bid_*` 出，空单 `bid_open` 入 / `ask_*` 出。
+
+最小有效策略 YAML 样例（`short:` 结构同 `long:`；单方向 `entry + exit` 节点 `<= 8`、深度 `<= 3`）：
+
+```yaml
+strategy_id: ema_cross_demo
+timeframe: "5m"
+symbols: [EUR_USD]
+stop_loss_pct: 0.01
+take_profit_pct: 0.02
+max_hold_bars: 48
+long:
+  entry:
+    and:
+      - cross_above: [mid_close, ema_24]
+      - greater: [ema_24, ema_24_1h]
+  exit:
+    or:
+      - cross_below: [mid_close, ema_24]
+      - greater: [rsi_12, 70.0]
+```
+
+最小有效自定义特征成对样例（`prev_high_break_24`，`0..23` 为 `NaN`、`24` 起有限）：
+
+===DRAFT_MD: prev_high_break_24.md===
+```yaml
+name: prev_high_break_24
+timeframe: "5m"
+periods: [24]
+depends_on: [mid_high, mid_close]
+outputs: [prev_high_break_24]
+warmup_bars: 24
+degenerate_fill:
+  note: "insufficient warmup bars yield NaN"
+```
+Distance from current close to the prior 24-bar high.
+===DRAFT_PY: prev_high_break_24.py===
+import numpy as np
+import pandas as pd
+
+META = {
+    "name": "prev_high_break_24",
+    "timeframe": "5m",
+    "periods": [24],
+    "depends_on": ["mid_high", "mid_close"],
+    "outputs": ["prev_high_break_24"],
+    "warmup_bars": 24,
+}
+
+def compute(df):
+    prev_high = df["mid_high"].rolling(24).max().shift(1)
+    return pd.DataFrame(
+        {"prev_high_break_24": (df["mid_close"] - prev_high).to_numpy(dtype=np.float64)}
+    )
+===END===
+
+## 6. 评估纪律
 
 综合审视 `by_symbol` 各品种覆盖率、`trade_count`、`stop_hit_rate`、`win_rate`、`total_return_sum` 与 `max_drawdown_ledger`：
 - 严禁零交易补 `0` 做等权平均；
